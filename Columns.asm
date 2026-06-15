@@ -98,7 +98,7 @@ _RAM_DD0B_HighestPriority db
 .enum $DD0E export
 _RAM_DD0E_FadeOutControl1 db
 _RAM_DD0F_FadeOutControl2 db
-_RAM_DD10_ db
+_RAM_DD10_MuteAfterFrames db
 _RAM_DD11_ db
 .ende
 
@@ -143,7 +143,7 @@ _RAM_DE60_SoundChannel6 db
 .orga $62dc
 
 _LABEL_62DC_SoundUpdate:
-	ld hl, _RAM_DD10_
+	ld hl, _RAM_DD10_MuteAfterFrames
 	ld a, (hl)
 	or a
 	jr z, +
@@ -592,7 +592,7 @@ _LABEL_6604_SoundRoutineDone:
 	inc de
   ; >=E0 = sound routines
 	cp $E0
-	jp nc, _LABEL_67FD_JumpToSoundRoutine
+	jp nc, _LABEL_67FD_DispatchSoundCommand
   ; If in raw tones mode, go there
 	bit VoiceFlagRawPSGTones, (ix+Voice.flags) ; check flag
 	jp nz, _LABEL_6670_RawTonesMode
@@ -975,8 +975,8 @@ _LABEL_67FC_ProcessChannel_DoNothing:
   ; Channel 4, noise?
 	ret
 
-_LABEL_67FD_JumpToSoundRoutine:
-	ld hl, _LABEL_6811_SoundRoutineRetsHere	; Overriding return address
+_LABEL_67FD_DispatchSoundCommand:
+	ld hl, _LABEL_6811_SoundCommandReturnsHere	; Overriding return address
 	push hl
 	sub $E0
 	ld hl, _DATA_6815_SoundRoutineTable
@@ -991,49 +991,51 @@ _LABEL_67FD_JumpToSoundRoutine:
 	ld a, (de) ; Read extra byte for it to consume
 	jp (hl)
 
-_LABEL_6811_SoundRoutineRetsHere:
+_LABEL_6811_SoundCommandReturnsHere:
 	inc de
 	jp _LABEL_6604_SoundRoutineDone
 
-; Jump Table from 6815 to 6854 (32 entries, indexed by unknown)
+; Sound command jump table. Commands $E0-$FF index this table after the opcode is consumed.
+; The dispatcher preloads A with the byte at DE; handlers with no parameters must dec de
+; before returning so _LABEL_6811_SoundCommandReturnsHere does not skip the next command.
 _DATA_6815_SoundRoutineTable:
-.dw _LABEL_69A5_SoundRoutineE0 ; $e0(a,b,c,d,e) -> +32
-.dw _LABEL_69A0_SoundRoutineE1 ; $e1(a) -> +37
-.dw _LABEL_6897_SoundRoutineE2 ; $e2() -> end?
-.dw _LABEL_689F_SoundRoutineE3_gotoIf ; $e3(ptr1, ptr2) -> $fe(ptr1, ptr2)
-.dw _LABEL_69A4_SoundRoutineE4_nop ; $e4()
-.dw _LABEL_6855_SoundRoutineE5 ; $e5(a) -> +8
-.dw _LABEL_68AF_SoundRoutineE6 ; $e6(a) -> +8
-.dw _LABEL_699A_SoundRoutineE7 ; $e7() -> flag
-.dw _LABEL_6982_SoundRoutineE8_setVibrato ; $e8(a) -> +14, +15
-.dw _LABEL_69A5_SoundRoutineE0 ; $e9 = e0
-.dw _LABEL_69A4_SoundRoutineE4_nop ; $ea
-.dw _LABEL_69A4_SoundRoutineE4_nop ; $eb
-.dw _LABEL_69A4_SoundRoutineE4_nop ; $ec
-.dw _LABEL_69A4_SoundRoutineE4_nop ; $ed
-.dw _LABEL_69A4_SoundRoutineE4_nop ; $ee
-.dw _LABEL_69D1_SoundRoutineEF_invalid ; $ef
-.dw _LABEL_698C_SoundRoutineF0 ; $f0() -> store ptr to +16, skip 3
-.dw _LABEL_69D1_SoundRoutineEF_invalid ; $f1
-.dw _LABEL_68F0_SoundRoutineF2 ; $f2() -> end?
-.dw _LABEL_68CA_SoundRoutineF3 ; $f3(a) -> raw PSG write?
-.dw _LABEL_68E6_SoundRoutineF4 ; $f4(a) -> set +6
-.dw _LABEL_68E2_SoundRoutineF5 ; $f5(a) -> set +7
-.dw _LABEL_68EA_SoundRoutineF6_goto ; $f6(ptr) -> goto ptr
-.dw _LABEL_696B_SoundRoutineF7_loopN ; $f7(a, ptr) -> goto ptr, a times
-.dw _LABEL_693E_SoundRoutineF8_call ; $f8(ptr) -> call ptr
-.dw _LABEL_6958_SoundRoutineF9_ret ; $f9() = return from call
-.dw _LABEL_68CA_SoundRoutineF3 ; $fa = f3
-.dw _LABEL_68C3_SoundRoutineFB_transpose ; $fb(a) -> add a to transposition
-.dw _LABEL_69D0_SoundRoutineFC_nop ; $fc
-.dw _LABEL_68F0_SoundRoutineF2 ; $fd = f2
-.dw _LABEL_68A5_SoundRoutineFE_gotoIf ; $fe(ptr1, ptr2) -> goto ptr1 if _RAM_DD08_ is 0, else ptr2
-.dw _LABEL_6864_SoundRoutineFF_stereo ; $ff
+.dw _LABEL_69A5_SoundRoutineE0_loadEnvelope ; $e0(stepDown, stepUp, target, stepToMax, releaseStep)
+.dw _LABEL_69A0_SoundRoutineE1_setDetune ; $e1(detune)
+.dw _LABEL_6897_SoundRoutineE2_resetToneOffset ; $e2()
+.dw _LABEL_689F_SoundRoutineE3_latchConditionAndJump ; $e3(ptrIfZero, ptrIfNonZero)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $e4(dummy)
+.dw _LABEL_6855_SoundRoutineE5_setFadeDependentAttenuation ; $e5(mode)
+.dw _LABEL_68AF_SoundRoutineE6_addAttenuation ; $e6(delta)
+.dw _LABEL_699A_SoundRoutineE7_holdEnvelope ; $e7()
+.dw _LABEL_6982_SoundRoutineE8_setKeyOffDelay ; $e8(delay)
+.dw _LABEL_69A5_SoundRoutineE0_loadEnvelope ; $e9 = e0
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ea(dummy)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $eb(dummy)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ec(dummy)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ed(dummy)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ee(dummy)
+.dw _LABEL_69D1_SoundRoutineEF_invalid ; $ef invalid, jumps into data
+.dw _LABEL_698C_SoundRoutineF0_setupPitchModulation ; $f0(data0, data1, data2, data3)
+.dw _LABEL_69D1_SoundRoutineEF_invalid ; $f1 invalid, jumps into data
+.dw _LABEL_68F0_SoundRoutineF2_stopVoice ; $f2()
+.dw _LABEL_68CA_SoundRoutineF3_writePsgByte ; $f3(value)
+.dw _LABEL_68E6_SoundRoutineF4_setPitchControl ; $f4(value)
+.dw _LABEL_68E2_SoundRoutineF5_setEnvelopeControl ; $f5(value)
+.dw _LABEL_68EA_SoundRoutineF6_jump ; $f6(ptr)
+.dw _LABEL_696B_SoundRoutineF7_loopN ; $f7(counterIndex, count, ptr)
+.dw _LABEL_693E_SoundRoutineF8_call ; $f8(ptr)
+.dw _LABEL_6958_SoundRoutineF9_ret ; $f9()
+.dw _LABEL_68CA_SoundRoutineF3_writePsgByte ; $fa = f3
+.dw _LABEL_68C3_SoundRoutineFB_transpose ; $fb(offset)
+.dw _LABEL_69D0_SoundRoutineFC_consumeByte ; $fc(dummy)
+.dw _LABEL_68F0_SoundRoutineF2_stopVoice ; $fd = f2
+.dw _LABEL_68A5_SoundRoutineFE_conditionalJump ; $fe(ptrIfZero, ptrIfNonZero)
+.dw _LABEL_6864_SoundRoutineFF_stereo ; $ff(mask)
 
-; 6th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_6855_SoundRoutineE5:
-  ; If param is 0, attenuation is (dd11)
-  ; Else it's 5 - (dd11)
+; $E5 mode
+; Sets this voice's attenuation from the global fade/effect value at DD11.
+; mode == 0 uses DD11 directly; any other mode uses 5 - DD11.
+_LABEL_6855_SoundRoutineE5_setFadeDependentAttenuation:
 	ld hl, _RAM_DD11_
 	or a
 	ld a, (hl)
@@ -1043,7 +1045,9 @@ _LABEL_6855_SoundRoutineE5:
 +:ld (ix+Voice.attenuation), a ; +8
 	ret
 
-; 32nd entry of Jump Table from 6815 (indexed by unknown)
+; $FF mask
+; Updates the Game Gear stereo control state for this PSG channel. The previous
+; per-voice mask is removed and the inverse of the new mask is applied.
 _LABEL_6864_SoundRoutineFF_stereo:
 	ld b, (ix+Voice.stereoMask)
 	ld (ix+Voice.stereoMask), a
@@ -1052,21 +1056,21 @@ _LABEL_6864_SoundRoutineFF_stereo:
 	cpl
 	ld c, a
 	ld a, (ix+Voice.commandHighBits)
-_LABEL_6874_:
+_LABEL_6874_ApplyStereoMaskForChannel:
 	cp PSG0 ; $80
-	jr z, _LABEL_688C_
+	jr z, _LABEL_688C_WriteStereoMask
 	rlc b
 	rlc c
 	cp PSG1 ; $A0
-	jr z, _LABEL_688C_
+	jr z, _LABEL_688C_WriteStereoMask
 	rlc b
 	rlc c
 	cp PSG2 ; $C0
-	jr z, _LABEL_688C_
+	jr z, _LABEL_688C_WriteStereoMask
   ; PSG3
 	rlc b
 	rlc c
-_LABEL_688C_:
+_LABEL_688C_WriteStereoMask:
   ; I think this is using the stereo control port to mute channels?
 	ld hl, _RAM_DD0A_
 	ld a, (hl)
@@ -1077,30 +1081,35 @@ _LABEL_688C_:
 	out (Port_Stereo), a
 	ret
 
-; 3rd entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_6897_SoundRoutineE2:
+; $E2
+; Resets the voice tone offset from the global tone offset byte. No parameter.
+_LABEL_6897_SoundRoutineE2_resetToneOffset:
 	ld a, (_RAM_DD09_ToneOffset)
 	ld (ix+Voice.toneOffset), a ; +5
 	dec de
 	ret
 
-; 4th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_689F_SoundRoutineE3_gotoIf:
+; $E3 ptrIfZero, ptrIfNonZero
+; Latches DD08 into DD07, then uses the same conditional jump logic as $FE.
+_LABEL_689F_SoundRoutineE3_latchConditionAndJump:
 	ld a, (_RAM_DD08_)
 	ld (_RAM_DD07_), a ; Never used?
   ; Fall through
   
-; 31st entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_68A5_SoundRoutineFE_gotoIf:
+; $FE ptrIfZero, ptrIfNonZero
+; Jumps to the first pointer if DD08 is zero, otherwise to the second pointer.
+_LABEL_68A5_SoundRoutineFE_conditionalJump:
 	ld a, (_RAM_DD08_)
 	or a
-	jr z, _LABEL_68EA_SoundRoutineF6_goto
+	jr z, _LABEL_68EA_SoundRoutineF6_jump
 	inc de
 	inc de
-	jr _LABEL_68EA_SoundRoutineF6_goto
+	jr _LABEL_68EA_SoundRoutineF6_jump
 
-; 7th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_68AF_SoundRoutineE6:
+; $E6 delta
+; Adds a signed-ish attenuation delta to the voice unless a fade-out is active.
+; The result is masked to the low nibble rather than saturated.
+_LABEL_68AF_SoundRoutineE6_addAttenuation:
 	ex af, af'
     ; If fading out, ignore
     ld a, (_RAM_DD0E_FadeOutControl1)
@@ -1113,14 +1122,17 @@ _LABEL_68AF_SoundRoutineE6:
 	ld (ix+Voice.attenuation), a ; +8
 	ret
 
-; 28th entry of Jump Table from 6815 (indexed by unknown)
+; $FB offset
+; Adds a signed note offset to the voice transposition.
 _LABEL_68C3_SoundRoutineFB_transpose:
 	add a, (ix+Voice.toneOffset) ; +5 += a
 	ld (ix+Voice.toneOffset), a
 	ret
 
-; 20th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_68CA_SoundRoutineF3:
+; $F3 value / $FA value
+; Writes a raw byte to the PSG. Values ending in %11 mute music channel 2 and
+; mark it as overridden; other values mark this voice as doing a raw PSG write.
+_LABEL_68CA_SoundRoutineF3_writePsgByte:
 	out (Port_PSG), a ; Direct write of data
 	or $FC
 	inc a
@@ -1135,18 +1147,22 @@ _LABEL_68CA_SoundRoutineF3:
 +:set 6, (ix+Voice.flags)
 	ret
 
-; 22nd entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_68E2_SoundRoutineF5:
+; $F5 value
+; Stores the envelope control byte directly.
+_LABEL_68E2_SoundRoutineF5_setEnvelopeControl:
 	ld (ix+Voice.envelopeControl), a
 	ret
 
-; 21st entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_68E6_SoundRoutineF4:
+; $F4 value
+; Stores the pitch modulation control byte directly.
+_LABEL_68E6_SoundRoutineF4_setPitchControl:
 	ld (ix+Voice.pitchControl), a
 	ret
 
-; 23rd entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_68EA_SoundRoutineF6_goto:
+; $F6 ptr
+; Sets DE to the target stream address. DE is left one byte before the target
+; because the shared command return path increments it.
+_LABEL_68EA_SoundRoutineF6_jump:
 	ex de, hl
 	ld e, (hl)
 	inc hl
@@ -1154,8 +1170,10 @@ _LABEL_68EA_SoundRoutineF6_goto:
 	dec de
 	ret
 
-; 19th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_68F0_SoundRoutineF2:
+; $F2 / $FD
+; Ends this voice, mutes its PSG channel, clears SFX priority, and releases
+; any overridden music voice for the same channel.
+_LABEL_68F0_SoundRoutineF2_stopVoice:
 	ld a, (ix+Voice.commandHighBits) ; Channel selector
 	cp PSG1 ; $A0 ; ch1
 	jr z, _f2_ch2
@@ -1195,9 +1213,11 @@ _f2_ch2:
 	cpl
 	ld c, a
 	ld a, (iy+Voice.commandHighBits)
-	jp _LABEL_6874_
+	jp _LABEL_6874_ApplyStereoMaskForChannel
 
-; 25th entry of Jump Table from 6815 (indexed by unknown)
+; $F8 ptr
+; Calls a stream subroutine by pushing the current stream pointer onto the
+; voice-local stack, then jumping to ptr.
 _LABEL_693E_SoundRoutineF8_call:
 	ld c, a ; data is an address
 	inc de
@@ -1218,7 +1238,8 @@ _LABEL_693E_SoundRoutineF8_call:
 	dec de ; because it will be incremented later
 	ret
 
-; 26th entry of Jump Table from 6815 (indexed by unknown)
+; $F9
+; Returns from a stream subroutine by popping DE from the voice-local stack.
 _LABEL_6958_SoundRoutineF9_ret:
   ; Read from stack to de
 	push ix
@@ -1234,7 +1255,9 @@ _LABEL_6958_SoundRoutineF9_ret:
 	inc (ix+Voice.stackOffset)
 	ret
 
-; 24th entry of Jump Table from 6815 (indexed by unknown)
+; $F7 counterIndex, count, ptr
+; Uses a byte in the voice work stack as a loop counter. On first visit the
+; counter is initialised from count; while non-zero, jumps to ptr.
 _LABEL_696B_SoundRoutineF7_loopN:
 	inc de
 	add a, $27 ; a + $27 -> bc
@@ -1251,19 +1274,22 @@ _LABEL_696B_SoundRoutineF7_loopN:
 +:
 	inc de
 	dec (hl)
-	jp nz, _LABEL_68EA_SoundRoutineF6_goto
+	jp nz, _LABEL_68EA_SoundRoutineF6_jump
 	inc de
 	ret
 
-; 9th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_6982_SoundRoutineE8_setVibrato:
+; $E8 delay
+; Sets the per-note delay before key-off/release envelope handling starts.
+_LABEL_6982_SoundRoutineE8_setKeyOffDelay:
 	call _LABEL_66D7_ApplyDurationMultiplier
 	ld (ix+Voice.keyOffCounter), a
 	ld (ix+Voice.keyOffDelay), a
 	ret
 
-; 17th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_698C_SoundRoutineF0:
+; $F0 data0, data1, data2, data3
+; Enables pitch modulation and stores a pointer to this command's parameter
+; block. The setup routine later copies/derives modulation state from it.
+_LABEL_698C_SoundRoutineF0_setupPitchModulation:
 	ld (ix+Voice.pitchDataPtr+0), e
 	ld (ix+Voice.pitchDataPtr+1), d
 	ld (ix+Voice.pitchControl), $80
@@ -1272,23 +1298,29 @@ _LABEL_698C_SoundRoutineF0:
 	inc de
 	ret
 
-; 8th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_699A_SoundRoutineE7:
+; $E7
+; Sets voice flag bit 1. Several update paths check this bit to suppress
+; envelope/key-off state changes for the current event. No parameter.
+_LABEL_699A_SoundRoutineE7_holdEnvelope:
 	set 1, (ix+Voice.flags)
 	dec de
 	ret
 
-; 2nd entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_69A0_SoundRoutineE1:
+; $E1 detune
+; Stores a signed PSG-period offset applied after note lookup and modulation.
+_LABEL_69A0_SoundRoutineE1_setDetune:
 	ld (ix+Voice.detune), a
 	ret
 
-; 5th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_69A4_SoundRoutineE4_nop:
+; $E4/$EA-$EE dummy
+; Consumes one parameter byte and otherwise does nothing.
+_LABEL_69A4_SoundRoutineE4_consumeByte:
 	ret
 
-; 1st entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_69A5_SoundRoutineE0:
+; $E0/$E9 stepDown, stepUp, target, stepToMax, releaseStep
+; Enables the volume envelope, resets the envelope level to $FF, and copies the
+; five envelope parameter bytes into the voice.
+_LABEL_69A5_SoundRoutineE0_loadEnvelope:
 	ld (ix+Voice.envelopeControl), $80
 	ld (ix+Voice.envelopeLevel), $FF
 	push de
@@ -1311,20 +1343,25 @@ _LABEL_69A5_SoundRoutineE0:
 	inc de
 	ret
 
-_LABEL_69C7_:
+; Helper, currently only reached if called manually/externally.
+; Stores 0 in envelopeBaseFlags for A == 0, otherwise stores bit 3.
+_LABEL_69C7_SetEnvelopeBaseFlagsFromA:
 	or a
-	jr z, _LABEL_69CC_
+	jr z, _LABEL_69CC_StoreEnvelopeBaseFlags
 	ld a, $08
-_LABEL_69CC_:
+_LABEL_69CC_StoreEnvelopeBaseFlags:
 	ld (ix+Voice.envelopeBaseFlags), a
 	ret
 
-; 29th entry of Jump Table from 6815 (indexed by unknown)
-_LABEL_69D0_SoundRoutineFC_nop:
+; $FC dummy
+; Consumes one parameter byte and otherwise does nothing.
+_LABEL_69D0_SoundRoutineFC_consumeByte:
 	ret
 
-; Data from 69D1 to 6A61 (145 bytes)
-_LABEL_69D1_SoundRoutineEF:
+; $EF/$F1 invalid
+; These command table entries jump into data, so they should never appear in a
+; valid stream.
+_LABEL_69D1_SoundRoutineEF_invalid:
 .db $02, $01, $00, $01, $02, $02, $03, $03, $04, $04, $81, $05, $02, $00, $00, $01
 .db $01, $02, $02, $02, $02, $03, $03, $03, $03, $04, $04, $04, $04, $05, $05, $05
 .db $05, $06, $06, $06, $06, $07, $07, $07, $08, $81
