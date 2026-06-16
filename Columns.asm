@@ -26,10 +26,19 @@ BANKS 1
 ; first 9 bytes of Voice...
 .endst
 
+.define VoiceFlagHoldEnvelope 1 ; bit 1 set -> disable envelope/key off
 .define VoiceFlagOverridden 2 ; bit 2 set -> run voice but don't output
 .define VoiceFlagRawPSGTones 3 ; bit 3 set -> data is raw PSG tones, not notes. Tone offset is now PSG values, not notes.
 .define VoiceFlagStop 4 ; bit 4 set -> run voice to the end of the current note and then do nothing
+,define VoiceFlag6 6 ; bit 6 = ?
 .define VoiceFlagActive 7 ; bit 7 set -> voice is active. 0 implies no data
+
+; Other bits = ?
+.define EnvelopeBit3Flag   3 ; ?
+.define EnvelopeAttackFlag 4 ; bit 4 set -> apply EnvelopeAttackRate. Priority over bits 5, 6
+.define EnvelopeDecayFlag  5 ; bit 5 set -> apply envelopeDecayRate. Priority over bit 6
+.define EnvelopeSustainFlag 6 ; bit 6 set -> apply envelopeSustainRate
+.define EnvelopeActiveFlag 7 ; bit 7 set -> active, 0 -> inactive
 
 .STRUCT Voice
 flags               db  ; +0
@@ -37,8 +46,8 @@ commandHighBits     db  ; +1 High 3 bits of a channel write, i.e. n << 6 | 1 << 
 durationMultiplier  db ; +2 Multiplier applied to all note lengths
 dataPtr             dw  ; +3-4 Pointer to data
 toneOffset          db  ; +5 = tone offset, in semitones
-pitchControl        db  ; +6 0 -> no pitch modulation, $80 -> use modulation data from pitchDataPtr
-envelopeControl     db  ; +7 0 -> no envelope, 1+ -> envelope index, bit 7 -> envelope active
+vibratoControl        db  ; +6 0 -> no pitch modulation, $80 -> use modulation data from vibratoDataPtr
+envelopeControl     db  ; +7 0 -> no envelope, bit 7 -> envelope active. Other values are confusing.
 attenuation         db  ; +8 overall attenuation of track, typically 0
 stackOffset         db  ; +9 Index into stack for call/return
 durCounter          db  ; +10 Counter for note duration
@@ -46,12 +55,12 @@ psgTone             dw ; +11-12
 duration            db ; +13 Duration counter reset value ; _envCounter          db  ; +13 ; index into current envelope
 keyOffCounter       db  ; +14 Counts down from keyOffDelay after a new note; on zero starts envelope release
 keyOffDelay         db  ; +15 Delay before key-off/release handling
-pitchDataPtr        dw  ; +16-17 Pointer to pitch modulation data
-pitchDelta          dw  ; +18-19 Signed tone delta applied by pitch modulation
-pitchStepCounter    db  ; +20 Gate for pitch modulation updates; normally kept at 1
-pitchHoldCounter    db  ; +21 Counts modulation frames before pitchDelta is advanced
-pitchDeltaStep      db  ; +22 Signed amount added to pitchDelta when pitchHoldCounter expires
-pitchFlipCounter    db  ; +23 Counts frames before pitchDeltaStep is negated
+vibratoDataPtr      dw  ; +16-17 Pointer to pitch modulation data
+vibratoDelta        dw  ; +18-19 Signed tone delta applied by pitch modulation
+vibratoStepCounter  db  ; +20 Gate for pitch modulation updates; normally kept at 1
+vibratoHoldCounter    db  ; +21 Counts modulation frames before vibratoDelta is advanced
+vibratoDeltaStep      db  ; +22 Signed amount added to vibratoDelta when vibratoHoldCounter expires
+pitchFlipCounter    db  ; +23 Counts frames before vibratoDeltaStep is negated
 _reserved24         db  ; +24 Unused/unknown in the code traced so far
 _reserved25         db  ; +25 Unused/unknown in the code traced so far
 _reserved26         db  ; +26 Unused/unknown in the code traced so far
@@ -59,23 +68,15 @@ _reserved27         db  ; +27 Unused/unknown in the code traced so far
 _reserved28         db  ; +28 Unused/unknown in the code traced so far
 envelopeFlags       db  ; +29 Envelope phase/state flags
 envelopeBaseFlags   db  ; +30 Extra envelope flags ORed into envelopeFlags when an envelope starts
-envelopeLevel       db  ; +31 Current envelope level before conversion to PSG attenuation
-envelopeStepDown    db  ; +32 Amount subtracted while envelopeFlags bit 4 is set
-envelopeStepUp      db  ; +33 Amount added while envelopeFlags bit 5 is set
-envelopeStepTarget  db  ; +34 Target level for envelopeFlags bit 5
-envelopeStepToMax   db  ; +35 Amount added while envelopeFlags bit 6 is set
-envelopeReleaseStep db  ; +36 Amount added during final release
+envelopeLevel       db  ; +31 Current envelope level before conversion to PSG attenuation. 0 = full loudness, 255 = silent
+EnvelopeAttackRate  db  ; +32 Amount subtracted while envelopeFlags bit 4 is set. This acts to increase the volume (attack)
+envelopeDecayRate   db  ; +33 Amount added while envelopeFlags bit 5 is set. This acts to decrease the volume (decay)
+envelopeSustainLevel db  ; +34 Target level for envelopeFlags bit 5. This is the decay target.
+envelopeSustainRate db  ; +35 Amount added while envelopeFlags bit 6 is set. This is the sustain decay rate?
+envelopeReleaseRate db  ; +36 Amount added during final release. Should be 0 or negative. This is the release rate.
 detune              db  ; +37 Signed PSG tone offset applied after note lookup/modulation
 stereoMask          db  ; +38 Last stereo command mask for this channel
-workStack           db  ; +39 Loop counters and call stack; stackOffset starts at $30 and grows downward
-workStack1          db  ; +40
-workStack2          db  ; +41
-workStack3          db  ; +42
-workStack4          db  ; +43
-workStack5          db  ; +44
-workStack6          db  ; +45
-workStack7          db  ; +46
-workStack8          db  ; +47
+workStack           dsb 9 ; +39..47 Loop counters and call stack; stackOffset starts at 48 and grows downward
 .ENDST
 
 
@@ -390,9 +391,9 @@ _LABEL_6479_LoadChannelData:
 	inc de
   ; Zero these three
 	xor a
-	ld (ix+Voice.workStack+0), a
-	ld (ix+Voice.workStack+1), a
-	ld (ix+Voice.workStack+2), a
+	ld (ix+Voice.workStack.1), a
+	ld (ix+Voice.workStack.2), a
+	ld (ix+Voice.workStack.3), a
   ; 1 -> +10 = duration counter, so notes are all due
 	inc a
 	ld (de), a
@@ -404,17 +405,19 @@ _LABEL_6479_LoadChannelData:
 	pop hl
 	ret
 
-_LABEL_64A7_:
-	bit 7, (ix+Voice.pitchControl)
+_LABEL_64A7_resetPitchModulation:
+	bit 7, (ix+Voice.vibratoControl)
 	ret z
-	bit 1, (ix+Voice.flags)
+	bit VoiceFlagHoldEnvelope, (ix+Voice.flags)
 	ret nz
-	ld e, (ix+Voice.pitchDataPtr+0) ; Reload data ptr from here
-	ld d, (ix+Voice.pitchDataPtr+1)
+  ; Load data pointer
+	ld e, (ix+Voice.vibratoDataPtr+0)
+	ld d, (ix+Voice.vibratoDataPtr+1)
+  ; Point hl at 
 	push ix
 	pop hl
 	ld b, $00
-	ld c, $14 ; +20 = ?
+	ld c, Voice.vibratoStepCounter ; +20
 	add hl, bc
 	ex de, hl
 	ldi ; Read three bytes from ptr to 20..22
@@ -424,20 +427,20 @@ _LABEL_64A7_:
 	srl a
 	ld (de), a
 	xor a
-	ld (ix+Voice.pitchDelta+0), a
-	ld (ix+Voice.pitchDelta+1), a
+	ld (ix+Voice.vibratoDelta+0), a
+	ld (ix+Voice.vibratoDelta+1), a
 	ret
 
-_LABEL_64D2_:
+_LABEL_64D2_resetEnvelope:
 	bit 7, (ix+Voice.envelopeControl)
 	ret z
-	bit 1, (ix+Voice.flags)
+	bit VoiceFlagHoldEnvelope, (ix+Voice.flags)
 	ret nz
 	bit 7, (ix+Voice.envelopeFlags)
 	ret nz
 	ld a, $FF
 	ld (ix+Voice.envelopeLevel), a
-	and $10
+	and $10 ; same as ld a, $10 = EnvelopeAttackFlag
 	or (ix+Voice.envelopeBaseFlags)
 	ld (ix+Voice.envelopeFlags), a
 	ret
@@ -445,32 +448,32 @@ _LABEL_64D2_:
 _LABEL_64EF_GetPSGTone:
 	ld l, (ix+Voice.psgTone+0) ; +11
 	ld h, (ix+Voice.psgTone+1) ; +12
-	ld a, (ix+Voice.pitchControl)
+	ld a, (ix+Voice.vibratoControl)
 	or a
 	ret z ; If +6 is 0, we are done
-	dec (ix+Voice.pitchStepCounter) ; Else if this is not 1, we are done
+	dec (ix+Voice.vibratoStepCounter) ; Else if this is not 1, we are done
 	ret nz
-	inc (ix+Voice.pitchStepCounter) ; Else increment it...
+	inc (ix+Voice.vibratoStepCounter) ; Else increment it...
 	push hl
-    ld l, (ix+Voice.pitchDelta+0) ; Read a word from here
-    ld h, (ix+Voice.pitchDelta+1)
-    dec (ix+Voice.pitchHoldCounter)
+    ld l, (ix+Voice.vibratoDelta+0) ; Read a word from here
+    ld h, (ix+Voice.vibratoDelta+1)
+    dec (ix+Voice.vibratoHoldCounter)
     jr nz, _LABEL_652D_
-    ld e, (ix+Voice.pitchDataPtr+0)
-    ld d, (ix+Voice.pitchDataPtr+1)
+    ld e, (ix+Voice.vibratoDataPtr+0)
+    ld d, (ix+Voice.vibratoDataPtr+1)
     push de
     pop iy
     ld a, (iy+1)
-    ld (ix+Voice.pitchHoldCounter), a
-    ld a, (ix+Voice.pitchDeltaStep)
+    ld (ix+Voice.vibratoHoldCounter), a
+    ld a, (ix+Voice.vibratoDeltaStep)
     ld c, a
     and $80
     rlca
     neg
     ld b, a
     add hl, bc
-    ld (ix+Voice.pitchDelta+0), l
-    ld (ix+Voice.pitchDelta+1), h
+    ld (ix+Voice.vibratoDelta+0), l
+    ld (ix+Voice.vibratoDelta+1), h
 _LABEL_652D_:
 	pop bc
 	add hl, bc
@@ -478,81 +481,104 @@ _LABEL_652D_:
 	ret nz
 	ld a, (iy+3)
 	ld (ix+Voice.pitchFlipCounter), a
-	ld a, (ix+Voice.pitchDeltaStep)
+	ld a, (ix+Voice.vibratoDeltaStep)
 	neg
-	ld (ix+Voice.pitchDeltaStep), a
+	ld (ix+Voice.vibratoDeltaStep), a
 	ret
 
-_LABEL_6542_:
+; Envelopes ar ecomputed as follows:
+; 1. The envelope level is an 8-bit attenuation: 0 = full volume, 255 = silent
+; 2. The envelope starts at 255 (silent)
+; 3. When a note starts, it decreases by EnvelopeAttackRate per frame until it gets to 0 (full volume)
+; 4. Then it increases by envelopeDecayRate per frame until it gets to envelopeSustainLevel (decay to sustain level)
+; 5. Then it increases/decreases by envelopeSustainRate per frame until the end of the note, or 255 (silent) (sustain (decay) rate)
+; 6. After the note stops, it will decay at the (higher) envelopeReleaseRate per frame until 255 (silent)
+; Example:
+; 64, 4, 96, 2, 16
+; -> Attack: 255, 191, 127, 63, 0 (5 frames)
+; -> Decay: 4, 8, ..., 96 (12 frames)
+; -> Sustain: 98, 100, ... (up to 80 frames)
+; -> Release: 112, 128, ... (up to 10 frames)
+
+_LABEL_6542_ApplyEnvelope:
 	ld a, (ix+Voice.envelopeControl)
 	or a
 	ret z
-	bit 4, (ix+Voice.envelopeFlags)
-	jr z, _LABEL_6567_
-	ld d, (ix+Voice.envelopeStepDown)
+  ; Highest priority: EnvelopeAttackFlag
+	bit EnvelopeAttackFlag, (ix+Voice.envelopeFlags)
+	jr z, ++
+  ; Step down
+	ld d, (ix+Voice.EnvelopeAttackRate)
 	ld a, (ix+Voice.envelopeLevel)
 	sub d
-	jr nc, _LABEL_6557_
+	jr nc, +
 	xor a
-_LABEL_6557_:
++:
 	or a
 	ld (ix+Voice.envelopeLevel), a
-	jr nz, _LABEL_65D5_
+	jr nz, _LABEL_65D5_EnvelopeDone ; We are done if we hit 0
 	ld a, (ix+Voice.envelopeFlags)
-	xor $30
+	xor %00110000 ; $30 ; Flip bits 4, 5 -> toggle down/up?
 	ld (ix+Voice.envelopeFlags), a
-	jr _LABEL_65D5_
+	jr _LABEL_65D5_EnvelopeDone
 
-_LABEL_6567_:
-	bit 5, (ix+Voice.envelopeFlags)
-	jr z, _LABEL_6597_
+++:
+  ; Second priority: EnvelopeDecayFlag
+	bit EnvelopeDecayFlag, (ix+Voice.envelopeFlags)
+	jr z, +++
+  ; Step up active
 	ld a, (ix+Voice.envelopeLevel)
-	ld d, (ix+Voice.envelopeStepUp)
-	ld e, (ix+Voice.envelopeStepTarget)
-	add a, d
-	jr c, _LABEL_657C_
-	cp e
-	jr c, _LABEL_657D_
-_LABEL_657C_:
+	ld d, (ix+Voice.envelopeDecayRate)
+	ld e, (ix+Voice.envelopeSustainLevel)
+	add a, d ; Add step
+	jr c, + ; If we went past 255, apply the max
+	cp e ; Else check if we went past the target
+	jr c, ++
++:
 	ld a, e
-_LABEL_657D_:
+++:
 	cp e
 	ld (ix+Voice.envelopeLevel), a
-	jr nz, _LABEL_65D5_
+	jr nz, _LABEL_65D5_EnvelopeDone
+  ; If we didn't get to the target yet, toggle state bits
 	ld a, (ix+Voice.envelopeFlags)
-	bit 3, (ix+Voice.envelopeFlags)
-	jr z, _LABEL_6590_
-	xor $30
-	jr _LABEL_6592_
-
-_LABEL_6590_:
-	xor $60
-_LABEL_6592_:
+	bit EnvelopeBit3Flag, (ix+Voice.envelopeFlags)
+	jr z, +
+	xor %00110000 ; $30 ; Toggle up/down bits
+	jr ++
++:
+	xor %01010000 ; $60 ; Toggle max/down flags
+++:
 	ld (ix+Voice.envelopeFlags), a
-	jr _LABEL_65D5_
+	jr _LABEL_65D5_EnvelopeDone
 
-_LABEL_6597_:
-	bit 6, (ix+Voice.envelopeFlags)
-	jr z, _LABEL_65B9_
++++:
+  ; Third priority: EnvelopeSustainFlag
+	bit EnvelopeSustainFlag, (ix+Voice.envelopeFlags)
+	jr z, ++
+  ; Add envelopeSustainRate until we get to 255
 	ld a, (ix+Voice.envelopeLevel)
-	ld d, (ix+Voice.envelopeStepToMax)
+	ld d, (ix+Voice.envelopeSustainRate)
 	add a, d
-	jr nc, _LABEL_65A8_
-	ld a, $FF
-_LABEL_65A8_:
-	cp $FF
+	jr nc, +
+	ld a, 255
++:
+	cp 255
 	ld (ix+Voice.envelopeLevel), a
-	jr nz, _LABEL_65D5_
+	jr nz, _LABEL_65D5_EnvelopeDone
+  ; If we got to max, clear flags 5..7
 	ld a, (ix+Voice.envelopeFlags)
-	and $8F
+	and %10001111 ; $8F
 	ld (ix+Voice.envelopeFlags), a
-	jr _LABEL_65D5_
+	jr _LABEL_65D5_EnvelopeDone
 
-_LABEL_65B9_:
+++:
+  ; No bits set -> release
 	ld a, (ix+Voice.envelopeLevel)
-	ld d, (ix+Voice.envelopeReleaseStep)
+	ld d, (ix+Voice.envelopeReleaseRate)
 	add a, d
-	jr nc, _LABEL_65D2_
+	jr nc, +
+  ; We got to the max, 
 	ld a, (ix+Voice.envelopeFlags)
 	and $0F
 	ld (ix+Voice.envelopeFlags), a
@@ -560,9 +586,10 @@ _LABEL_65B9_:
 	ld (ix+Voice.envelopeLevel), a
 	jp _LABEL_67EB_StopChannel
 
-_LABEL_65D2_:
++:
 	ld (ix+Voice.envelopeLevel), a
-_LABEL_65D5_:
+_LABEL_65D5_EnvelopeDone:
+  ; Take our 8-bit value and shift down to 4 bits
 	ld a, (ix+Voice.envelopeLevel)
 	rrca
 	rrca
@@ -572,10 +599,13 @@ _LABEL_65D5_:
 	ret
 
 _LABEL_65DF_MessWith29:
-	bit 1, (ix+Voice.flags)
+  ; If envelopes are disabled, do nothing
+	bit VoiceFlagHoldEnvelope, (ix+Voice.flags)
 	ret nz
+  ; If the envelope is inactive, just stop the channel
 	bit 7, (ix+Voice.envelopeControl)
 	jp z, _LABEL_67EB_StopChannel
+  ; Else clear the envelope flags -> 
 	ld a, (ix+Voice.envelopeFlags)
 	and $0F
 	or $80
@@ -583,7 +613,7 @@ _LABEL_65DF_MessWith29:
 	ret
 
 _LABEL_65F6_GetNextSoundDataByte:
-	res 1, (ix+Voice.flags)
+	res VoiceFlagHoldEnvelope, (ix+Voice.flags)
 	res VoiceFlagStop, (ix+Voice.flags)
 	ld e, (ix+Voice.dataPtr+0) ; data pointer
 	ld d, (ix+Voice.dataPtr+1)
@@ -631,17 +661,18 @@ _LABEL_663A_ProcessDurationValue:
 +:; Store data pointer back to RAM
 	ld (ix+Voice.dataPtr+0), e ; +3
 	ld (ix+Voice.dataPtr+1), d ; +4
-	bit 1, (ix+Voice.flags)
+	bit VoiceFlagHoldEnvelope, (ix+Voice.flags)
 	ret nz
 	bit 6, (ix+Voice.flags)
 	jr nz, _LABEL_6658_
 	res 5, (ix+Voice.flags)
 _LABEL_6658_:
-  ; reset vibrato?
+  ; reset key off delay
 	ld a, (ix+Voice.keyOffDelay)
 	ld (ix+Voice.keyOffCounter), a
+  ; zero pitch hold counter
 	xor a
-	ld (ix+Voice.pitchHoldCounter), a
+	ld (ix+Voice.vibratoHoldCounter), a
 	bit 7, (ix+Voice.envelopeControl)
 	ret nz
 	ld (ix+Voice.envelopeLevel), a
@@ -899,8 +930,8 @@ _LABEL_676D_UpdateVoice:
 	call _LABEL_65F6_GetNextSoundDataByte
 	bit VoiceFlagStop, (ix+Voice.flags)
 	ret nz ; Don't proceed if this flag is set
-	call _LABEL_64A7_
-	call _LABEL_64D2_
+	call _LABEL_64A7_resetPitchModulation
+	call _LABEL_64D2_resetEnvelope
 	jr ++
 
 +:; Duration counter is not 0
@@ -911,7 +942,7 @@ _LABEL_676D_UpdateVoice:
 	dec (ix+Voice.keyOffCounter)
 	call z, _LABEL_65DF_MessWith29
 +:
-	ld a, (ix+Voice.pitchControl)
+	ld a, (ix+Voice.vibratoControl)
 	or a
 	jr z, _LABEL_67CD_
 ++:
@@ -947,11 +978,13 @@ _LABEL_676D_UpdateVoice:
 	rrca
 	out (Port_PSG), a
 _LABEL_67CD_:
-	call _LABEL_6542_
+  ; Get the atetnuation level from the envelope
+	call _LABEL_6542_ApplyEnvelope
 	bit VoiceFlagOverridden, (ix+Voice.flags)
 	ret nz
 	bit VoiceFlagStop, (ix+Voice.flags)
 	ret nz
+  ; Add any extra global attenuation
 	add a, (ix+Voice.attenuation) ; +8
 	bit 4, a ; If >15 then clamp to 15
 	jr z, +
@@ -1015,11 +1048,11 @@ _DATA_6815_SoundRoutineTable:
 .dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ed(dummy)
 .dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ee(dummy)
 .dw _LABEL_69D1_SoundRoutineEF_invalid ; $ef invalid, jumps into data
-.dw _LABEL_698C_SoundRoutineF0_setupPitchModulation ; $f0(data0, data1, data2, data3)
+.dw _LABEL_698C_SoundRoutineF0_setVibrato ; $f0(data0, data1, data2, data3)
 .dw _LABEL_69D1_SoundRoutineEF_invalid ; $f1 invalid, jumps into data
 .dw _LABEL_68F0_SoundRoutineF2_stopVoice ; $f2()
 .dw _LABEL_68CA_SoundRoutineF3_writePsgByte ; $f3(value)
-.dw _LABEL_68E6_SoundRoutineF4_setPitchControl ; $f4(value)
+.dw _LABEL_68E6_SoundRoutineF4_setvibratoControl ; $f4(value)
 .dw _LABEL_68E2_SoundRoutineF5_setEnvelopeControl ; $f5(value)
 .dw _LABEL_68EA_SoundRoutineF6_jump ; $f6(ptr)
 .dw _LABEL_696B_SoundRoutineF7_loopN ; $f7(counterIndex, count, ptr)
@@ -1116,7 +1149,7 @@ _LABEL_68AF_SoundRoutineE6_addAttenuation:
     or a
     ret nz
 	ex af, af'
-	res 4, (ix+Voice.flags)
+	res VoiceFlagStop, (ix+Voice.flags)
 	add a, (ix+Voice.attenuation) ; +8
 	and $0F ; Not clamping?
 	ld (ix+Voice.attenuation), a ; +8
@@ -1155,8 +1188,8 @@ _LABEL_68E2_SoundRoutineF5_setEnvelopeControl:
 
 ; $F4 value
 ; Stores the pitch modulation control byte directly.
-_LABEL_68E6_SoundRoutineF4_setPitchControl:
-	ld (ix+Voice.pitchControl), a
+_LABEL_68E6_SoundRoutineF4_setvibratoControl:
+	ld (ix+Voice.vibratoControl), a
 	ret
 
 ; $F6 ptr
@@ -1179,6 +1212,7 @@ _LABEL_68F0_SoundRoutineF2_stopVoice:
 	jr z, _f2_ch2
 	cp PSG2 ; $C0 ; ch2
 	jr z, _f2_ch3
+  ; ch3 is different
 	bit 6, (ix+Voice.flags) ; flag
 	jr nz, +
 	ld hl, MusicChannels.3.flags ; flags
@@ -1197,8 +1231,8 @@ _f2_ch3:
 
 _f2_ch2:
 	ld hl, MusicChannels.2.flags ; flags
-+:res 2, (hl)
-	set 4, (hl)
++:res VoiceFlagOverridden, (hl)
+	set VoiceFlagStop, (hl)
 	or $1F ; Set max attenuation
 	out (Port_PSG), a
 	xor a
@@ -1287,12 +1321,12 @@ _LABEL_6982_SoundRoutineE8_setKeyOffDelay:
 	ret
 
 ; $F0 data0, data1, data2, data3
-; Enables pitch modulation and stores a pointer to this command's parameter
-; block. The setup routine later copies/derives modulation state from it.
-_LABEL_698C_SoundRoutineF0_setupPitchModulation:
-	ld (ix+Voice.pitchDataPtr+0), e
-	ld (ix+Voice.pitchDataPtr+1), d
-	ld (ix+Voice.pitchControl), $80
+; Enables vibrato and stores a pointer to this command's parameter
+; block. The setup routine later copies/derives vibrato state from it.
+_LABEL_698C_SoundRoutineF0_setVibrato:
+	ld (ix+Voice.vibratoDataPtr+0), e
+	ld (ix+Voice.vibratoDataPtr+1), d
+	ld (ix+Voice.vibratoControl), $80 ; Enabled
 	inc de
 	inc de
 	inc de
@@ -1302,7 +1336,7 @@ _LABEL_698C_SoundRoutineF0_setupPitchModulation:
 ; Sets voice flag bit 1. Several update paths check this bit to suppress
 ; envelope/key-off state changes for the current event. No parameter.
 _LABEL_699A_SoundRoutineE7_holdEnvelope:
-	set 1, (ix+Voice.flags)
+	set VoiceFlagHoldEnvelope, (ix+Voice.flags)
 	dec de
 	ret
 
@@ -1321,14 +1355,14 @@ _LABEL_69A4_SoundRoutineE4_consumeByte:
 ; Enables the volume envelope, resets the envelope level to $FF, and copies the
 ; five envelope parameter bytes into the voice.
 _LABEL_69A5_SoundRoutineE0_loadEnvelope:
-	ld (ix+Voice.envelopeControl), $80
-	ld (ix+Voice.envelopeLevel), $FF
+	ld (ix+Voice.envelopeControl), $80 ; Enable envelope
+	ld (ix+Voice.envelopeLevel), $FF ; Reset to fully off
 	push de
-    ; Copy 5 bytes to ix+32
+    ; Copy 5 bytes to ix+32 = envelope parameters
     push ix
     pop hl
     ld b, $00
-    ld c, Voice.envelopeStepDown
+    ld c, Voice.EnvelopeAttackRate
     add hl, bc
     ex de, hl
     ldi

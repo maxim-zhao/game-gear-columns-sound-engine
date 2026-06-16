@@ -87,7 +87,7 @@ def dump_sequence(f, strings, doneDataOffsets, pendingDataOffsets):
         elif b == 0xE0:
             flush(pendingDB, strings)
             data = struct.unpack("BBBBB", f.read(5))
-            strings.append(f".db $e0 {data[0]} {data[1]} {data[2]} {data[3]} {data[4]} ; Unknown 5 bytes")
+            strings.append(f"  SoundEnvelope({data[0]}, {data[1]}, {data[2]}, {data[3]}, {data[4]}) ; Attack rate, decay rate, sustain level, sustain rate, release rate")
         elif b == 0xE3:
             flush(pendingDB, strings)
             data = struct.unpack("HH", f.read(4))
@@ -105,7 +105,7 @@ def dump_sequence(f, strings, doneDataOffsets, pendingDataOffsets):
         elif b == 0xF0:
             flush(pendingDB, strings)
             data = struct.unpack("BBBB", f.read(4))
-            strings.append(f".db $f0 {data[0]} {data[1]} {data[2]} {data[3]} ; Store location")
+            strings.append(f"  SoundSetPitchModulation({data[0]}, {data[1]}, {data[2]}, {data[3]}) ; Steps, hold, delta step, flip count")
         elif b == 0xF2:
             flush(pendingDB, strings)
             strings.append(f"  SoundEnd")
