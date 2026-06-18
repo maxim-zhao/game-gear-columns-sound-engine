@@ -32,62 +32,20 @@ def dump_sequence(f, strings, doneDataOffsets, pendingDataOffsets):
         b = ord(f.read(1))
         if b < 0x80:
             pendingDB.append(f"{b:d}")
-        #elif b == 0xE0:
-        #    flush(pendingDB, strings)
-        #    strings.append(f"  SoundVolume({ord(f.read(1))})")
-        #elif b == 0xE1:
-        #    flush(pendingDB, strings)
-        #    strings.append(f"  SoundEndMask(${ord(f.read(1)):02x})")
-        #    done = True
-        #elif b == 0xE2:
-        #    flush(pendingDB, strings)
-        #    strings.append("  SoundPeriodicTone2")
-        #elif b == 0xE3:
-        #    flush(pendingDB, strings)
-        #    strings.append(f"  SoundEnvelope({ord(f.read(1))})")
-        #elif b == 0xE4:
-        #    flush(pendingDB, strings)
-        #    strings.append("  SoundWhiteTone2")
-        #elif b == 0xE5:
-        #    flush(pendingDB, strings)
-        #    address = struct.unpack("H", f.read(2))[0]
-        #    strings.append(f"  SoundJump({makeDataLabel(address)})")
-        #    pendingDataOffsets.add(address) # Might be somewhere new
-        #    done = True
-        #elif b == 0xE6:
-        #    flush(pendingDB, strings)
-        #    address = struct.unpack("H", f.read(2))[0]
-        #    strings.append(f"  SoundCall({makeDataLabel(address)})")
-        #    pendingDataOffsets.add(address)
-        #elif b == 0xE7:
-        #    flush(pendingDB, strings)
-        #    strings.append("  SoundReturn")
-        #    done = True
-        #elif b == 0xE8:
-        #    flush(pendingDB, strings)
-        #    strings.append("  SoundPitchBendOn")
-        #elif b == 0xE9:
-        #    flush(pendingDB, strings)
-        #    strings.append("  SoundPitchBendOff")
-        #elif b == 0xEA:
-        #    flush(pendingDB, strings)
-        #    data = struct.unpack("BBH", f.read(4))
-        #    strings.append(f"  SoundLoop({data[0]}, {data[1]}, {makeDataLabel(data[2])})")
-        #    pendingDataOffsets.add(data[2])
-        #elif b == 0xEB:
-        #    flush(pendingDB, strings)
-        #    offset = struct.unpack("b", f.read(1))[0]
-        #    strings.append(f"  SoundTranspose({offset:+d})")
-        #elif b == 0xEC:
-        #    flush(pendingDB, strings)
-        #    strings.append(f"  SoundSetFlags24")
-        #elif b == 0xED:
-        #    flush(pendingDB, strinF0)
-        #    strings.append(f"  SoundClearFlags2F0)
+        elif b == 0x80:
+            flush(pendingDB, strings)
+            strings.append(f"  SoundKeyUp()")
         elif b == 0xE0:
             flush(pendingDB, strings)
             data = struct.unpack("BBBBB", f.read(5))
             strings.append(f"  SoundEnvelope({data[0]}, {data[1]}, {data[2]}, {data[3]}, {data[4]}) ; Attack rate, decay rate, sustain level, sustain rate, release rate")
+        elif b == 0xE1:
+            flush(pendingDB, strings)
+            data = struct.unpack("b", f.read(1))
+            strings.append(f"  SoundDetune({data[0]:+})")
+        elif b == 0xE2:
+            flush(pendingDB, strings)
+            strings.append(f"  SoundGetGlobalTranspose()")
         elif b == 0xE3:
             flush(pendingDB, strings)
             data = struct.unpack("HH", f.read(4))
@@ -95,25 +53,40 @@ def dump_sequence(f, strings, doneDataOffsets, pendingDataOffsets):
             pendingDataOffsets.add(data[0])
             pendingDataOffsets.add(data[1])
             done = True
+        elif b == 0xE5:
+            flush(pendingDB, strings)
+            data = struct.unpack("b", f.read(1))
+            strings.append(f"  SetFadeDependentAttenuation({data[0]})")
         elif b == 0xE6:
             flush(pendingDB, strings)
             data = struct.unpack("b", f.read(1))
             strings.append(f"  SoundChangeVolume({data[0]:+})")
         elif b == 0xE7:
             flush(pendingDB, strings)
-            strings.append(f".db $e7 ; Set flag 0")
+            strings.append(f"  SoundSustain()")
         elif b == 0xF0:
             flush(pendingDB, strings)
             data = struct.unpack("BBBB", f.read(4))
-            strings.append(f"  SoundSetPitchModulation({data[0]}, {data[1]}, {data[2]}, {data[3]}) ; Steps, hold, delta step, flip count")
+            strings.append(f"  SoundSetVibrato({data[0]}, {data[1]}, {data[2]}, {data[3]}) ; Delay, delta, delta frames, flip frames")
         elif b == 0xF2:
             flush(pendingDB, strings)
-            strings.append(f"  SoundEnd")
+            strings.append(f"  SoundEnd()")
+            done = True
+        elif b == 0xF3:
+            flush(pendingDB, strings)
+            data = struct.unpack("B", f.read(1))
+            strings.append(f"  SoundRawPSG(${data[0]:x})")
         elif b == 0xF6:
             flush(pendingDB, strings)
             address = struct.unpack("H", f.read(2))[0]
             strings.append(f"  SoundJump({makeDataLabel(address)})")
             pendingDataOffsets.add(address) # Might be somewhere new
+            done = True
+        elif b == 0xF7:
+            flush(pendingDB, strings)
+            data = struct.unpack("BBH", f.read(4))
+            strings.append(f"  SoundLoop({data[0]}, {data[1]}, {makeDataLabel(data[2])}) ; index, count, location")
+            pendingDataOffsets.add(data[2]) # Might be somewhere new
             done = True
         elif b == 0xF8:
             flush(pendingDB, strings)
@@ -124,6 +97,10 @@ def dump_sequence(f, strings, doneDataOffsets, pendingDataOffsets):
             flush(pendingDB, strings)
             strings.append(f"  SoundReturn")
             done= True
+        elif b == 0xFB:
+            flush(pendingDB, strings)
+            data = struct.unpack("b", f.read(1))
+            strings.append(f"  SoundTranspose({data[0]:+})")
         elif b == 0xFE:
             flush(pendingDB, strings)
             data = struct.unpack("HH", f.read(4))
@@ -131,10 +108,15 @@ def dump_sequence(f, strings, doneDataOffsets, pendingDataOffsets):
             pendingDataOffsets.add(data[0])
             pendingDataOffsets.add(data[1])
             done = True
-        elif 0x80 <= b <=0xc4:
-            pendingDB.append(note_names[b - 0x80])
+        elif b == 0xFF:
+            flush(pendingDB, strings)
+            data = struct.unpack("B", f.read(1))
+            strings.append(f"  SoundStereo({data[0]:x})")
+        elif 0x81 <= b < 0x81 + len(note_names):
+            pendingDB.append(note_names[b - 0x81])
         else:
-            pendingDB.append(f"${b:02x}")
+            flush(pendingDB, strings)
+            strings.append(f"${b:02x} <-- gave up here")
             done = True
     flush(pendingDB, strings)
     offset = f.tell() - 1

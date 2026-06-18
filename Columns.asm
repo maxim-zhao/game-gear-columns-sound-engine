@@ -30,6 +30,7 @@ BANKS 1
 .define VoiceFlagOverridden 2 ; bit 2 set -> run voice but don't output
 .define VoiceFlagRawPSGTones 3 ; bit 3 set -> data is raw PSG tones, not notes. Tone offset is now PSG values, not notes.
 .define VoiceFlagStop 4 ; bit 4 set -> run voice to the end of the current note and then do nothing
+.define VoiceFlag5 5 ; bit 5 = disable vibrato/detune?
 ,define VoiceFlag6 6 ; bit 6 = ?
 .define VoiceFlagActive 7 ; bit 7 set -> voice is active. 0 implies no data
 
@@ -46,7 +47,7 @@ commandHighBits     db  ; +1 High 3 bits of a channel write, i.e. n << 6 | 1 << 
 durationMultiplier  db ; +2 Multiplier applied to all note lengths
 dataPtr             dw  ; +3-4 Pointer to data
 toneOffset          db  ; +5 = tone offset, in semitones
-vibratoControl        db  ; +6 0 -> no pitch modulation, $80 -> use modulation data from vibratoDataPtr
+vibratoControl        db  ; +6 0 -> no vibrato, $80 -> use vibrato data from vibratoDataPtr
 envelopeControl     db  ; +7 0 -> no envelope, bit 7 -> envelope active. Other values are confusing.
 attenuation         db  ; +8 overall attenuation of track, typically 0
 stackOffset         db  ; +9 Index into stack for call/return
@@ -57,10 +58,10 @@ keyOffCounter       db  ; +14 Counts down from keyOffDelay after a new note; on 
 keyOffDelay         db  ; +15 Delay before key-off/release handling
 vibratoDataPtr      dw  ; +16-17 Pointer to pitch modulation data
 vibratoDelta        dw  ; +18-19 Signed tone delta applied by pitch modulation
-vibratoStepCounter  db  ; +20 Gate for pitch modulation updates; normally kept at 1
-vibratoHoldCounter    db  ; +21 Counts modulation frames before vibratoDelta is advanced
-vibratoDeltaStep      db  ; +22 Signed amount added to vibratoDelta when vibratoHoldCounter expires
-pitchFlipCounter    db  ; +23 Counts frames before vibratoDeltaStep is negated
+vibratoDelayFrames  db  ; +20 Frames before vibrato starts
+vibratoFramesPerStep  db  ; +21 Counts modulation frames before vibratoDelta is advanced
+vibratoDeltaStep    db  ; +22 Signed amount added to vibratoDelta when vibratoFramesPerStep expires
+vibratoDirectionChangeFrames db  ; +23 Counts frames before vibratoDeltaStep is negated
 _reserved24         db  ; +24 Unused/unknown in the code traced so far
 _reserved25         db  ; +25 Unused/unknown in the code traced so far
 _reserved26         db  ; +26 Unused/unknown in the code traced so far
@@ -82,25 +83,24 @@ workStack           dsb 9 ; +39..47 Loop counters and call stack; stackOffset st
 
 .enum $DD01 export
 _RAM_DD01_SpeedControlCounter db
-_RAM_DD02_SpeedControlValue db
-_RAM_DD03_SoundTrigger db
-_RAM_DD04_MusicTrigger2 db
-_RAM_DD05_MusicTrigger3 db
+_RAM_DD02_SpeedControlValue db ; Accessed from the game to speed up music. A one-frame delay is inserted every n frames, so lower values = slower music.
+_RAM_DD03_SoundTrigger db ; Values >=$80 will trigger music
+_RAM_DD04_SoundTriggerCandidates dsb 3 ; Values >=$80 written here will be written to _RAM_DD03_SoundTrigger according to their priority.
 .ende
 
 .enum $DD07 export
-_RAM_DD07_ db
-_RAM_DD08_ db
-_RAM_DD09_ToneOffset db
-_RAM_DD0A_ db
-_RAM_DD0B_HighestPriority db
+_RAM_DD07_ConditionalJumpControlBackup db ; Backup of following byte, if the music data asks for it. Never used
+_RAM_DD08_ConditionalJumpControl db ; Conditional jumps take the first target when non-zero, second when zero
+_RAM_DD09_GlobalTranspose db ; Tone offset that _LABEL_6897_SoundRoutineE2_getGlobalTranspose will set
+_RAM_DD0A_StereoMask db ; GG stereo register value 
+_RAM_DD0B_HighestPriority db ; Used when resolving priorities in _RAM_DD04_SoundTriggerCandidates
 .ende
 
 .enum $DD0E export
-_RAM_DD0E_FadeOutControl1 db
+_RAM_DD0E_FadeOutControl1  ; State control for fade out
 _RAM_DD0F_FadeOutControl2 db
-_RAM_DD10_MuteAfterFrames db
-_RAM_DD11_ db
+_RAM_DD10_MuteAfterFrames db ; Control to stop sound with a delay? Unused
+_RAM_DD11_SpecialAttenuation db ; Control for tracks using this feature, affects channel volume
 .ende
 
 .enum $DD40 export
@@ -140,7 +140,7 @@ _RAM_DE60_SoundChannel6 db
 .define Port_Stereo $06
 .define Port_PSG $7F
 
-.bank 1 slot 1
+.bank 0 slot 0
 .orga $62dc
 
 _LABEL_62DC_SoundUpdate:
@@ -199,8 +199,8 @@ _LABEL_6342_ProcessSpeedControl:
 	ret
 
 _LABEL_635B_ProcessMusicTriggers:
-  ; Process three bytes from _RAM_DD04_MusicTrigger2
-	ld de, _RAM_DD04_MusicTrigger2
+  ; Process three bytes from _RAM_DD04_SoundTriggerCandidates
+	ld de, _RAM_DD04_SoundTriggerCandidates
 	call +
 	call +
 +:
@@ -209,7 +209,7 @@ _LABEL_635B_ProcessMusicTriggers:
 	jr z, ++
   ; Value is not $00 or $80
 	dec a
-	ld hl, _DATA_69FB_MusicPriorities ; Maps indices to priorities
+	ld hl, _DATA_69FB_MusicAndSFXPriorities ; Maps indices to priorities
 	ld c, a
 	call _LABEL_66D2_AddCToHL
 	ld hl, _RAM_DD0B_HighestPriority
@@ -332,7 +332,7 @@ _LABEL_6431_TriggerDone:
 
 _LABEL_6437_NewSFX:
 	sub $90
-	ld hl, $6A48
+	ld hl, _DATA_6a48_SFXDataPointers
 	call _LABEL_66C8_LookupTableWord
 	ld b, (hl) ; Count of channels
 	inc hl
@@ -405,27 +405,30 @@ _LABEL_6479_LoadChannelData:
 	pop hl
 	ret
 
-_LABEL_64A7_resetPitchModulation:
+_LABEL_64A7_resetVibrato:
+  ; If vibrato is not enabled, do nothing
 	bit 7, (ix+Voice.vibratoControl)
 	ret z
+  ; If the hold bit is set, do nothing
 	bit VoiceFlagHoldEnvelope, (ix+Voice.flags)
 	ret nz
   ; Load data pointer
 	ld e, (ix+Voice.vibratoDataPtr+0)
 	ld d, (ix+Voice.vibratoDataPtr+1)
-  ; Point hl at 
+  ; Copy first three bytes to vibratoDelayFrames..vibratoDeltaStep
 	push ix
 	pop hl
 	ld b, $00
-	ld c, Voice.vibratoStepCounter ; +20
+	ld c, Voice.vibratoDelayFrames ; +20
 	add hl, bc
 	ex de, hl
 	ldi ; Read three bytes from ptr to 20..22
 	ldi
 	ldi
-	ld a, (hl) ; ???
+	ld a, (hl) ; Fourth byte is divided by 2, so the first time we only go halfway -> the triangle is centred on the true frequency
 	srl a
-	ld (de), a
+	ld (de), a ; Then loaded to vibratoDirectionChangeFrames
+  ; reset vibratoDelta to 0
 	xor a
 	ld (ix+Voice.vibratoDelta+0), a
 	ld (ix+Voice.vibratoDelta+1), a
@@ -445,48 +448,80 @@ _LABEL_64D2_resetEnvelope:
 	ld (ix+Voice.envelopeFlags), a
 	ret
 
+; How vibrato works:
+; 1. There is no effect for vibratoDelayFrames frames.
+; 2. After that, the tone is stepped up (or down) by vibratoDeltaStep every vibratoFramesPerStep frames
+; 3. Every vibratoDirectionChangeFrames, vibratoDeltaStep is negated, so the direction changes
+; It is required that vibratoDirectionChangeFrames is a multiple of vibratoFramesPerStep.
+; The first "phase" has half the usual length, so that the triangle modulation is centred on the base frequency.
+; Example:
+; 16, 3, 1, 6
+; -> wait 16 frames
+; -> then move up by 3 every frame for 6/3 frames
+; -> then move down by 3 every frame for 6 frames
+; -> then move up by 3 every frame for 6 frames
+; -> repeat last two
+;                   /╲          /╲
+;                  ╱  ╲        ╱  ╲
+; ________________╱    ╲      ╱    ╲      ╱
+;                       ╲    ╱      ╲    ╱
+;                        ╲  ╱        ╲  ╱
+;                         ╲╱          ╲╱
+
 _LABEL_64EF_GetPSGTone:
 	ld l, (ix+Voice.psgTone+0) ; +11
 	ld h, (ix+Voice.psgTone+1) ; +12
 	ld a, (ix+Voice.vibratoControl)
 	or a
-	ret z ; If +6 is 0, we are done
-	dec (ix+Voice.vibratoStepCounter) ; Else if this is not 1, we are done
+	ret z ; If no vibrato, we are done
+  ; Decrement the delay counter until it is 0
+	dec (ix+Voice.vibratoDelayFrames)
 	ret nz
-	inc (ix+Voice.vibratoStepCounter) ; Else increment it...
-	push hl
+  ; Then increment it again so it will keep hitting 0 from now on
+	inc (ix+Voice.vibratoDelayFrames)
+	push hl ; Save PSG value while we compute the delta
+    ; Read the current delta
     ld l, (ix+Voice.vibratoDelta+0) ; Read a word from here
     ld h, (ix+Voice.vibratoDelta+1)
-    dec (ix+Voice.vibratoHoldCounter)
-    jr nz, _LABEL_652D_
+    ; We update it every vibratoFramesPerStep frames
+    dec (ix+Voice.vibratoFramesPerStep)
+    jr nz, +
+    ; Then we get the data pointer into iy
     ld e, (ix+Voice.vibratoDataPtr+0)
     ld d, (ix+Voice.vibratoDataPtr+1)
     push de
     pop iy
+    ; ...so we can read the reset value for that counter
     ld a, (iy+1)
-    ld (ix+Voice.vibratoHoldCounter), a
+    ld (ix+Voice.vibratoFramesPerStep), a
+    ; Now apply the step. Load it to C
     ld a, (ix+Voice.vibratoDeltaStep)
     ld c, a
+    ; Sign extend through B
     and $80
     rlca
     neg
     ld b, a
+    ; Add it on and save it for next time
     add hl, bc
     ld (ix+Voice.vibratoDelta+0), l
     ld (ix+Voice.vibratoDelta+1), h
-_LABEL_652D_:
-	pop bc
++:pop bc
+  ; Add it on
 	add hl, bc
-	dec (ix+Voice.pitchFlipCounter)
+  ; Now check how many times we've stepped
+	dec (ix+Voice.vibratoDirectionChangeFrames)
 	ret nz
+  ; If that hit 0, we reload the counter and negate the step.
+  ; Note that iy is not always correct here - but it is when  vibratoDirectionChangeFrames is a multiple of vibratoFramesPerStep. vibratoFramesPerStep is usually 1 anyway.
 	ld a, (iy+3)
-	ld (ix+Voice.pitchFlipCounter), a
+	ld (ix+Voice.vibratoDirectionChangeFrames), a
 	ld a, (ix+Voice.vibratoDeltaStep)
 	neg
 	ld (ix+Voice.vibratoDeltaStep), a
 	ret
 
-; Envelopes ar ecomputed as follows:
+; How envelopes work:
 ; 1. The envelope level is an 8-bit attenuation: 0 = full volume, 255 = silent
 ; 2. The envelope starts at 255 (silent)
 ; 3. When a note starts, it decreases by EnvelopeAttackRate per frame until it gets to 0 (full volume)
@@ -499,6 +534,15 @@ _LABEL_652D_:
 ; -> Decay: 4, 8, ..., 96 (12 frames)
 ; -> Sustain: 98, 100, ... (up to 80 frames)
 ; -> Release: 112, 128, ... (up to 10 frames)
+; ╲                    /
+;  ╲                  /
+;   ╲                / Release
+;    ╲      ________/
+;     ╲    / Sustain
+;      ╲  /
+;       ╲/ Decay
+; Attack 
+
 
 _LABEL_6542_ApplyEnvelope:
 	ld a, (ix+Voice.envelopeControl)
@@ -663,17 +707,17 @@ _LABEL_663A_ProcessDurationValue:
 	ld (ix+Voice.dataPtr+1), d ; +4
 	bit VoiceFlagHoldEnvelope, (ix+Voice.flags)
 	ret nz
-	bit 6, (ix+Voice.flags)
-	jr nz, _LABEL_6658_
-	res 5, (ix+Voice.flags)
-_LABEL_6658_:
+	bit VoiceFlag6, (ix+Voice.flags)
+	jr nz, +
+	res VoiceFlag5, (ix+Voice.flags)
++:
   ; reset key off delay
 	ld a, (ix+Voice.keyOffDelay)
 	ld (ix+Voice.keyOffCounter), a
-  ; zero pitch hold counter
+  ; zero vibrato hold counter
 	xor a
-	ld (ix+Voice.vibratoHoldCounter), a
-	bit 7, (ix+Voice.envelopeControl)
+	ld (ix+Voice.vibratoFramesPerStep), a
+	bit EnvelopeActiveFlag, (ix+Voice.envelopeControl)
 	ret nz
 	ld (ix+Voice.envelopeLevel), a
 	ret
@@ -684,8 +728,15 @@ _LABEL_666B_Value80:
 
 _LABEL_6670_RawTonesMode:
   ; We are in "raw PSG" mode
-  ; Every note is a PSG value followed by a duration
-	ld h, a ; Continue reading to hl
+  ; Each data is 3 bytes:
+  ; $xx $yy $tt
+  ; If $xxyy = 0:
+  ;   Set PSG tone to 0
+  ; Else:
+  ;   Set PSG tone to $xxyy + 
+  ; Then:
+  ;   Wait t frames
+	ld h, a ; Continue reading to hl + toneOffset
 	ld a, (de)
 	inc de
 	ld l, a
@@ -730,7 +781,7 @@ _LABEL_66A1_MutePSG:
     ld c, Port_PSG
     otir
     ld a, $FF
-    ld (_RAM_DD0A_), a
+    ld (_RAM_DD0A_StereoMask), a
 	pop bc
 	pop hl
 	jp _LABEL_6431_TriggerDone
@@ -779,76 +830,76 @@ _LABEL_66D7_ApplyDurationMultiplier:
 ; Data from 66E1 to 676C (140 bytes)
 _DATA_66E1_ToneTable:
 ; Different to Hang On!
-.dw $0356 ; C3 +2.3 ; Can't actually be used?
-.dw $0326 ; C♯3 +2.4
-.dw $02F9 ; D3 +1.9
-.dw $02CE ; D♯3 +2.6
-.dw $02A5 ; E3 +4.4
-.dw $0280 ; F3 +1.7
-.dw $025C ; F♯3 +1.9
-.dw $023A ; G3 +2.2
-.dw $021A ; G♯3 +2.2
-.dw $01FB ; A3 +5.0
-.dw $01DF ; A♯3 +3.3
-.dw $01C4 ; B3 +3.8
-.dw $01AB ; C4 +2.3
-.dw $0193 ; C♯4 +2.4
-.dw $017D ; D4 -0.4
-.dw $0167 ; D♯4 +2.6
-.dw $0153 ; E4 +1.8
-.dw $0140 ; F4 +1.7
-.dw $012E ; F♯4 +1.9
-.dw $011D ; G4 +2.2
-.dw $010D ; G♯4 +2.2
-.dw $00FE ; A4 +1.6
-.dw $00EF ; A♯4 +6.9
-.dw $00E2 ; B4 +3.8
-.dw $00D6 ; C4 -1.8
-.dw $00C9 ; C♯5 +6.7
-.dw $00BE ; D5 +4.2
-.dw $00B4 ; D♯5 -2.2
-.dw $00A9 ; E5 +6.9
-.dw $00A0 ; F5 +1.7
-.dw $0097 ; F♯5 +1.9
-.dw $008F ; G5 -3.9
-.dw $0087 ; G♯5 -4.2
-.dw $007F ; A5 +1.6
-.dw $0078 ; A♯5 -0.3
-.dw $0071 ; B5 +3.8
-.dw $006B ; C5 -1.8
-.dw $0065 ; C♯6 -1.9
-.dw $005F ; D6 +4.2
-.dw $005A ; D♯6 -2.2
-.dw $0055 ; E6 -3.3
-.dw $0050 ; F6 +1.7
-.dw $004B ; F♯6 +13.4
-.dw $0047 ; G6 +8.3
-.dw $0043 ; G♯6 +8.7
-.dw $0040 ; A6 -12.0
-.dw $003C ; A♯6 -0.3
-.dw $0039 ; B6 -11.5
-.dw $0036 ; C6 -17.9
-.dw $0033 ; C♯7 -18.9
-.dw $0030 ; D7 -14.0
-.dw $002D ; D♯7 -2.2
-.dw $002B ; E7 -23.5
-.dw $0028 ; F7 +1.7
-.dw $0026 ; F♯7 -9.5
-.dw $0024 ; G7 -15.9
-.dw $0022 ; G♯7 -17.0
-.dw $0020 ; A7 -12.0
-.dw $001F ; A7 +42.9
-.dw $001D ; B7 -41.6
-.dw $001B ; C7 -17.9
-.dw $001A ; C8 +47.5
-.dw $0018 ; D8 -14.0
-.dw $0017 ; D♯8 -40.3
-.dw $0016 ; D♯8 +36.7
-.dw $0015 ; E8 +17.2
-.dw $0013 ; F♯8 -9.5
-.dw $0012 ; G8 -15.9
-.dw $0011 ; G♯8 -17.0
-.dw $0000 ; Not a note
+.dw $0356 ; $81 = C3 +2.3 ; Can't actually be used?
+.dw $0326 ; $82 = C♯3 +2.4
+.dw $02F9 ; $83 = D3 +1.9
+.dw $02CE ; $84 = D♯3 +2.6
+.dw $02A5 ; $85 = E3 +4.4
+.dw $0280 ; $86 = F3 +1.7
+.dw $025C ; $87 = F♯3 +1.9
+.dw $023A ; $88 = G3 +2.2
+.dw $021A ; $89 = G♯3 +2.2
+.dw $01FB ; $8a = A3 +5.0
+.dw $01DF ; $8b = A♯3 +3.3
+.dw $01C4 ; $8c = B3 +3.8
+.dw $01AB ; $8d = C4 +2.3
+.dw $0193 ; $8e = C♯4 +2.4
+.dw $017D ; $8f = D4 -0.4
+.dw $0167 ; $90 = D♯4 +2.6
+.dw $0153 ; $91 = E4 +1.8
+.dw $0140 ; $92 = F4 +1.7
+.dw $012E ; $93 = F♯4 +1.9
+.dw $011D ; $94 = G4 +2.2
+.dw $010D ; $95 = G♯4 +2.2
+.dw $00FE ; $96 = A4 +1.6
+.dw $00EF ; $97 = A♯4 +6.9
+.dw $00E2 ; $98 = B4 +3.8
+.dw $00D6 ; $99 = C4 -1.8
+.dw $00C9 ; $9a = C♯5 +6.7
+.dw $00BE ; $9b = D5 +4.2
+.dw $00B4 ; $9c = D♯5 -2.2
+.dw $00A9 ; $9d = E5 +6.9
+.dw $00A0 ; $9e = F5 +1.7
+.dw $0097 ; $9f = F♯5 +1.9
+.dw $008F ; $a0 = G5 -3.9
+.dw $0087 ; $a1 = G♯5 -4.2
+.dw $007F ; $a2 = A5 +1.6
+.dw $0078 ; $a3 = A♯5 -0.3
+.dw $0071 ; $a4 = B5 +3.8
+.dw $006B ; $a5 = C5 -1.8
+.dw $0065 ; $a6 = C♯6 -1.9
+.dw $005F ; $a7 = D6 +4.2
+.dw $005A ; $a8 = D♯6 -2.2
+.dw $0055 ; $a9 = E6 -3.3
+.dw $0050 ; $aa = F6 +1.7
+.dw $004B ; $ab = F♯6 +13.4
+.dw $0047 ; $ac = G6 +8.3
+.dw $0043 ; $ad = G♯6 +8.7
+.dw $0040 ; $ae = A6 -12.0
+.dw $003C ; $af = A♯6 -0.3
+.dw $0039 ; $b0 = B6 -11.5
+.dw $0036 ; $b1 = C6 -17.9
+.dw $0033 ; $b2 = C♯7 -18.9
+.dw $0030 ; $b3 = D7 -14.0
+.dw $002D ; $b4 = D♯7 -2.2
+.dw $002B ; $b5 = E7 -23.5
+.dw $0028 ; $b6 = F7 +1.7
+.dw $0026 ; $b7 = F♯7 -9.5
+.dw $0024 ; $b8 = G7 -15.9
+.dw $0022 ; $b9 = G♯7 -17.0
+.dw $0020 ; $ba = A7 -12.0
+.dw $001F ; $bb = A7 +42.9
+.dw $001D ; $bc = B7 -41.6
+.dw $001B ; $bd = C7 -17.9
+.dw $001A ; $be = C8 +47.5
+.dw $0018 ; $bf = D8 -14.0
+.dw $0017 ; $c0 = D♯8 -40.3
+.dw $0016 ; $c1 = D♯8 +36.7
+.dw $0015 ; $c2 = E8 +17.2
+.dw $0013 ; $c3 = F♯8 -9.5
+.dw $0012 ; $c4 = G8 -15.9
+.dw $0011 ; $c5 = G♯8 -17.0
+.dw $0000 ; $c6 = Not a note
 
 .enum $80
   🎵80SpecialDunno ; not 🎵C3
@@ -930,7 +981,7 @@ _LABEL_676D_UpdateVoice:
 	call _LABEL_65F6_GetNextSoundDataByte
 	bit VoiceFlagStop, (ix+Voice.flags)
 	ret nz ; Don't proceed if this flag is set
-	call _LABEL_64A7_resetPitchModulation
+	call _LABEL_64A7_resetVibrato
 	call _LABEL_64D2_resetEnvelope
 	jr ++
 
@@ -944,27 +995,32 @@ _LABEL_676D_UpdateVoice:
 +:
 	ld a, (ix+Voice.vibratoControl)
 	or a
-	jr z, _LABEL_67CD_
+	jr z, +++
 ++:
-	call _LABEL_64EF_GetPSGTone
+	call _LABEL_64EF_GetPSGTone ; with vibrato applied
 	bit VoiceFlagOverridden, (ix+Voice.flags)
 	ret nz
-	bit 6, (ix+Voice.flags)
+	bit VoiceFlag6, (ix+Voice.flags)
 	ret nz
-	bit 5, (ix+Voice.flags)
-	jr nz, _LABEL_67CD_
+	bit VoiceFlag5, (ix+Voice.flags)
+	jr nz, +++
+  ; Apply detune
+  ; Extend detune to 16 bits
 	ld d, $00
 	ld a, (ix+Voice.detune)
 	or a
 	jp p, +
 	dec d
 +:ld e, a
+  ; Add to tone value
 	add hl, de
 	ld a, (ix+Voice.commandHighBits)
 	cp PSG3 ; $E0
 	jr nz, +
+  ; If ch3, change to ch2
 	ld a, PSG2 ; $C0
 +:ld c, a
+  ; And emit the tone value
 	ld a, l
 	and $0F
 	or c
@@ -977,8 +1033,8 @@ _LABEL_676D_UpdateVoice:
 	rrca
 	rrca
 	out (Port_PSG), a
-_LABEL_67CD_:
-  ; Get the atetnuation level from the envelope
++++:
+  ; Get the attenuation level from the envelope
 	call _LABEL_6542_ApplyEnvelope
 	bit VoiceFlagOverridden, (ix+Voice.flags)
 	ret nz
@@ -1034,19 +1090,19 @@ _LABEL_6811_SoundCommandReturnsHere:
 _DATA_6815_SoundRoutineTable:
 .dw _LABEL_69A5_SoundRoutineE0_loadEnvelope ; $e0(stepDown, stepUp, target, stepToMax, releaseStep)
 .dw _LABEL_69A0_SoundRoutineE1_setDetune ; $e1(detune)
-.dw _LABEL_6897_SoundRoutineE2_resetToneOffset ; $e2()
-.dw _LABEL_689F_SoundRoutineE3_latchConditionAndJump ; $e3(ptrIfZero, ptrIfNonZero)
-.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $e4(dummy)
-.dw _LABEL_6855_SoundRoutineE5_setFadeDependentAttenuation ; $e5(mode)
+.dw _LABEL_6897_SoundRoutineE2_getGlobalTranspose ; $e2()
+.dw _LABEL_689F_SoundRoutineE3_conditionalJumpWithBackup ; $e3(ptrIfZero, ptrIfNonZero)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $e4(dummy) (unused)
+.dw _LABEL_6855_SoundRoutineE5_setSpecialAttenuation ; $e5(mode)
 .dw _LABEL_68AF_SoundRoutineE6_addAttenuation ; $e6(delta)
 .dw _LABEL_699A_SoundRoutineE7_holdEnvelope ; $e7()
-.dw _LABEL_6982_SoundRoutineE8_setKeyOffDelay ; $e8(delay)
-.dw _LABEL_69A5_SoundRoutineE0_loadEnvelope ; $e9 = e0
-.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ea(dummy)
-.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $eb(dummy)
-.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ec(dummy)
-.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ed(dummy)
-.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ee(dummy)
+.dw _LABEL_6982_SoundRoutineE8_setKeyOffDelay ; $e8(delay) (unused)
+.dw _LABEL_69A5_SoundRoutineE0_loadEnvelope ; $e9 = e0 (unused)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ea(dummy) (unused)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $eb(dummy) (unused)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ec(dummy) (unused)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ed(dummy) (unused)
+.dw _LABEL_69A4_SoundRoutineE4_consumeByte ; $ee(dummy) (unused)
 .dw _LABEL_69D1_SoundRoutineEF_invalid ; $ef invalid, jumps into data
 .dw _LABEL_698C_SoundRoutineF0_setVibrato ; $f0(data0, data1, data2, data3)
 .dw _LABEL_69D1_SoundRoutineEF_invalid ; $f1 invalid, jumps into data
@@ -1066,15 +1122,16 @@ _DATA_6815_SoundRoutineTable:
 .dw _LABEL_6864_SoundRoutineFF_stereo ; $ff(mask)
 
 ; $E5 mode
-; Sets this voice's attenuation from the global fade/effect value at DD11.
-; mode == 0 uses DD11 directly; any other mode uses 5 - DD11.
-_LABEL_6855_SoundRoutineE5_setFadeDependentAttenuation:
-	ld hl, _RAM_DD11_
+; Sets this voice's attenuation from _RAM_DD11_SpecialAttenuation
+; mode == 0 -> use (_RAM_DD11_SpecialAttenuation)
+; mode != 0 -> use 5 - (_RAM_DD11_SpecialAttenuation)
+_LABEL_6855_SoundRoutineE5_setSpecialAttenuation:
+	ld hl, _RAM_DD11_SpecialAttenuation
 	or a
 	ld a, (hl)
 	jr z, +
 	neg
-	add a, $05
+	add a, 5
 +:ld (ix+Voice.attenuation), a ; +8
 	ret
 
@@ -1105,7 +1162,7 @@ _LABEL_6874_ApplyStereoMaskForChannel:
 	rlc c
 _LABEL_688C_WriteStereoMask:
   ; I think this is using the stereo control port to mute channels?
-	ld hl, _RAM_DD0A_
+	ld hl, _RAM_DD0A_StereoMask
 	ld a, (hl)
 	or b
 	and c
@@ -1116,23 +1173,25 @@ _LABEL_688C_WriteStereoMask:
 
 ; $E2
 ; Resets the voice tone offset from the global tone offset byte. No parameter.
-_LABEL_6897_SoundRoutineE2_resetToneOffset:
-	ld a, (_RAM_DD09_ToneOffset)
+; This is used to allow the game to adjust the music pitch,
+; but it only takes effect when the music reaches this control byte.
+_LABEL_6897_SoundRoutineE2_getGlobalTranspose:
+	ld a, (_RAM_DD09_GlobalTranspose)
 	ld (ix+Voice.toneOffset), a ; +5
 	dec de
 	ret
 
 ; $E3 ptrIfZero, ptrIfNonZero
 ; Latches DD08 into DD07, then uses the same conditional jump logic as $FE.
-_LABEL_689F_SoundRoutineE3_latchConditionAndJump:
-	ld a, (_RAM_DD08_)
-	ld (_RAM_DD07_), a ; Never used?
+_LABEL_689F_SoundRoutineE3_conditionalJumpWithBackup:
+	ld a, (_RAM_DD08_ConditionalJumpControl)
+	ld (_RAM_DD07_ConditionalJumpControlBackup), a ; Never used
   ; Fall through
   
 ; $FE ptrIfZero, ptrIfNonZero
 ; Jumps to the first pointer if DD08 is zero, otherwise to the second pointer.
 _LABEL_68A5_SoundRoutineFE_conditionalJump:
-	ld a, (_RAM_DD08_)
+	ld a, (_RAM_DD08_ConditionalJumpControl)
 	or a
 	jr z, _LABEL_68EA_SoundRoutineF6_jump
 	inc de
@@ -1177,7 +1236,7 @@ _LABEL_68CA_SoundRoutineF3_writePsgByte:
 	set 2, (hl)
 	ret
 
-+:set 6, (ix+Voice.flags)
++:set VoiceFlag6, (ix+Voice.flags)
 	ret
 
 ; $F5 value
@@ -1213,12 +1272,12 @@ _LABEL_68F0_SoundRoutineF2_stopVoice:
 	cp PSG2 ; $C0 ; ch2
 	jr z, _f2_ch3
   ; ch3 is different
-	bit 6, (ix+Voice.flags) ; flag
+	bit VoiceFlag6, (ix+Voice.flags) ; flag
 	jr nz, +
 	ld hl, MusicChannels.3.flags ; flags
-	res 2, (hl)
-	res 6, (hl)
-	set 4, (hl)
+	res VoiceFlagOverridden, (hl)
+	res VoiceFlag6, (hl)
+	set VoiceFlagStop, (hl)
 	ld hl, MusicChannels.6.flags ; clear flags
 	ld (hl), $00
   ; fall through
@@ -1396,64 +1455,980 @@ _LABEL_69D0_SoundRoutineFC_consumeByte:
 ; These command table entries jump into data, so they should never appear in a
 ; valid stream.
 _LABEL_69D1_SoundRoutineEF_invalid:
+; No idea what this data is :)
+; Looks like a manual envelope?
 .db $02, $01, $00, $01, $02, $02, $03, $03, $04, $04, $81, $05, $02, $00, $00, $01
 .db $01, $02, $02, $02, $02, $03, $03, $03, $03, $04, $04, $04, $04, $05, $05, $05
 .db $05, $06, $06, $06, $06, $07, $07, $07, $08, $81
 
-_DATA_69FB_MusicPriorities:
-.dsb 15, $78 ; All the same!
-.db $48, $50, $40, $70, $60, $30, $60, $60, $80, $80, $80, $80, $80, $80, $80, $80
-.db $70, $80, $80, $80, $80, $80, $70, $70, $70
+_DATA_69FB_MusicAndSFXPriorities:
+.dsb 15, $78 ; All the same for music $81..$8f
+; Actual SFX
+.db $48, $50, $40, $70, $60, $30, $60
+; SFX 90 at different priorities
+.db $60, $80
+; No SFX here, unused data
+.db $80, $80, $80, $80, $80, $80, $80, $70, $80, $80, $80, $80, $80, $70, $70, $70
 
 ; Byte per music for speed control
 ; 4 for in-game plus (unused?) Boy Wonder
 ; 0 for the rest
+; No data for music $88+
 _DATA_6A23_MusicStartingSpeeds:
 	.db $00, $00, $04, $04, $00, $04, $04
 
 ; Word per music
 _DATA_6A2A_MusicDataPointers:
-.dw Song81_6A5A, Song82_6B81, $6BD6, $7079, $7182, $71FE, $76E0, Song81_6A5A, Song81_6A5A, Song81_6A5A, Song81_6A5A, Song81_6A5A, Song81_6A5A, Song81_6A5A, Song81_6A5A
+.dw Song81_6A5A, Song82_6B81, Song83_6BD6, Song84_7079
+.dw Song85_7182, Song86_71FE, Song87_76E0
+; Higher indices point at the $81 data, but are missing data above
+.dsw 8, Song81_6A5A
 
 _DATA_6a48_SFXDataPointers:
-.dw $7E76, $7EBA, $7EDE, $7F06, $7F34, $7F5C, $7F6C, $7F8E, $7E76
+.dw SFX90_7E76, SFX91_7EBA, SFX92_7EDE, SFX93_7F06
+.dw SFX94_7F34, SFX95_7F5C, SFX96_7F6C, SFX90_7F8E
+.dw SFX90_7E76
 
 Song81_6A5A:
 .db 3 ; channels
-  ChannelHeader $80, PSG0, $03, MusicData_6a76, -24, $00, 6, 2
-  ChannelHeader $80, PSG1, $03, MusicData_6acf, -24, $00, 6, 4
-  ChannelHeader $80, PSG2, $03, MusicData_6b2a, -24, $00, 6, 4
-; followed by
+  ChannelHeader $80, PSG0, 3, MusicData_6a76, -24, $00, 6, 2
+  ChannelHeader $80, PSG1, 3, MusicData_6acf, -24, $00, 6, 4
+  ChannelHeader $80, PSG2, 3, MusicData_6b2a, -24, $00, 6, 4
+
 MusicData_6a76:
+  SoundSetVibrato(16, 1, 1, 6) ; Delay, delta, delta frames, flip frames
+  SoundEnvelope(64, 4, 64, 1, 8) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵A7, 6, 6, 6, 🎵E7, 3, 🎵F♯7, 🎵G7, 12, 3, 🎵F♯7, 🎵E7, 🎵D7, 🎵C♯7, 6, 6, 6, 3, 🎵D7, 🎵E7, 12
+  SoundKeyUp()
+.db 🎵F♯7, 6, 6, 6, 3, 🎵G7, 🎵A7, 12, 🎵A7, 3, 🎵A7, 🎵G7, 🎵F♯7, 🎵E7, 12, 🎵A7, 🎵F♯7, 24, 🎵G7, 6, 6, 3, 🎵F♯7, 🎵E7, 🎵A7, 🎵F♯7, 12, 🎵D7, 🎵C♯7, 6, 6, 6, 3, 🎵D7, 🎵E7, 12, 🎵G7, 6, 🎵F♯7, 🎵E7, 12, 🎵A7, 🎵F♯7, 🎵G7, 3, 🎵F♯7, 🎵E7, 🎵D7, 🎵C♯7, 18, 🎵D7, 6, 24
+  SoundJump(MusicData_6a81)
+; data ends at $6ace
 
 MusicData_6acf:
+  SoundSetVibrato(16, 3, 1, 6) ; Delay, delta, delta frames, flip frames
+  SoundEnvelope(64, 4, 96, 2, 16) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵C♯7, 3, 3, 🎵A6, 6, 🎵E6, 🎵A6, 🎵B6, 3, 3, 🎵G6, 6, 🎵D6, 🎵G6
+  SoundSustain()
+.db 6, 🎵A6, 3, 6, 🎵C♯7, 3, 🎵A6, 6, 🎵B6, 🎵G6, 🎵E6, 12
+  SoundSustain()
+.db 6, 🎵F♯6, 3, 6, 🎵D6, 3, 🎵F♯6, 6, 🎵A6, 🎵A6, 🎵F♯6, 🎵D6, 🎵A6, 12, 🎵E6, 🎵D6, 24, 🎵B6, 6, 6, 🎵G6, 🎵B6, 🎵A6, 12, 🎵F♯6, 6, 🎵A6, 🎵E6, 🎵F♯6, 🎵G6, 🎵A6, 🎵C♯6, 24, 🎵E6, 12, 🎵A6, 6, 🎵E6, 🎵F♯6, 12, 🎵D6, 6, 🎵F♯6, 🎵A6, 🎵E6, 🎵A6, 🎵E6, 🎵D6, 24
+  SoundJump(MusicData_6ada)
+; data ends at $6b29
 
 MusicData_6b2a:
+  SoundSetVibrato(16, 3, 1, 6) ; Delay, delta, delta frames, flip frames
+  SoundEnvelope(64, 4, 64, 5, 16) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵E7, 3, 9, 🎵C♯7, 6, 🎵E7, 🎵D7, 3, 9, 🎵B6, 6, 🎵D7
+  SoundSustain()
+.db 6, 🎵E7, 3, 6, 🎵F♯7, 3, 🎵E7, 6
+  SoundKeyUp()
+.db 12, 🎵A6, 🎵D7, 6, 6, 6, 3, 🎵E7, 🎵F♯7, 12, 🎵G7, 3, 🎵F♯7, 🎵E7, 🎵D7, 🎵C♯7, 12, 12, 🎵A6, 24, 🎵B7, 6, 6, 3, 🎵A7, 🎵B7, 🎵C8, 🎵D8, 12, 🎵A7, 🎵E7, 6, 🎵A7, 🎵G7, 🎵B7, 🎵A7, 24, 12, 🎵B7, 6, 🎵C8, 🎵D8, 12, 🎵C8, 6, 🎵B7, 🎵A7, 18, 🎵F♯7, 6, 24
+  SoundJump(MusicData_6b35)
+; data ends at $6b80
+
 
 Song82_6B81:
 .db 3 ; channels
-  ChannelHeader $80, PSG0, $03, MusicData_6b9d, -24, $00, 6, 2
-  ChannelHeader $80, PSG1, $03, MusicData_6bb0, -24, $00, 6, 2
-  ChannelHeader $80, PSG2, $03, MusicData_6bc3, -24, $00, 6, 2
+  ChannelHeader $80, PSG0, 3, MusicData_6b9d, -24, $00, 6, 2
+  ChannelHeader $80, PSG1, 3, MusicData_6bb0, -24, $00, 6, 2
+  ChannelHeader $80, PSG2, 3, MusicData_6bc3, -24, $00, 6, 2
 
 MusicData_6b9d:
+  SoundEnvelope(224, 30, 32, 2, 16) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵A6, 4, 🎵G6, 🎵A6, 🎵E7, 24, 🎵G7, 12, 🎵F♯7, 🎵D7, 🎵E7, 48
+  SoundEnd
+; data ends at $6baf
 
 MusicData_6bb0:
+  SoundEnvelope(224, 30, 32, 2, 16) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵E6, 4, 🎵D6, 🎵E6, 🎵A6, 24, 🎵D7, 12, 12, 🎵A6, 🎵C♯7, 48
+  SoundEnd
+; data ends at $6bc2
 
 MusicData_6bc3:
+  SoundEnvelope(224, 30, 32, 2, 16) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵C♯7, 4, 🎵B6, 🎵C♯7, 🎵C♯7, 24, 🎵B6, 12, 🎵A6, 🎵F♯6, 🎵A6, 48
+  SoundEnd
+; data ends at $6bd5
 
-  
-.BANK 1 SLOT 1
-.ORG $0000
 
-; Data from 7FF0 to 7FF7 (8 bytes)
-.db "TMR SEGA"
+Song83_6BD6:
+.db 3 ; channels
+  ChannelHeader $80, PSG0, 2, MusicData_6bf2, -36, $00, 5, 2
+  ChannelHeader $80, PSG1, 2, MusicData_6e01, -24, $00, 11, 3
+  ChannelHeader $80, PSG2, 2, MusicData_6fa5, -24, $00, 8, 3
 
-; Data from 7FF8 to 7FF8 (1 bytes)
-_DATA_7FF8_:
-.db $01
+MusicData_6bf2:
+  SoundEnvelope(96, 8, 50, 8, 7) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(10, 3, 1, 6) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_6d06)
+.db 🎵D7, 🎵A7, 🎵E7, 🎵C7, 🎵E7, 🎵B7, 🎵E7, 🎵G7, 🎵E7, 🎵G♯7, 🎵E7, 🎵B7, 🎵E7, 🎵D8, 🎵E7, 🎵C7, 🎵B7, 🎵G7, 🎵D7, 🎵G7, 🎵A7, 🎵B7, 🎵A7, 🎵G7, 🎵A7, 🎵F♯7, 🎵G7, 🎵A7, 🎵F♯7, 🎵D7, 🎵E7, 🎵F♯7, 🎵D7, 🎵A7, 🎵E7, 🎵A7, 🎵C7, 🎵B7, 🎵G♯7, 🎵D8, 🎵B7, 🎵D8, 🎵B7, 🎵G♯7, 🎵E7, 🎵G♯7, 🎵B7, 🎵D8, 🎵B7, 🎵G7, 🎵A7, 🎵B7, 🎵E7, 🎵A7, 🎵B7, 🎵C7, 🎵A7, 🎵F♯7, 🎵G7, 🎵A7, 🎵D7, 🎵B7, 🎵A7, 🎵G7, 🎵A7, 🎵G7, 48
+  SoundJumpConditional1(MusicData_6c48, MusicData_6cf2)
+; data ends at $6c47
 
-; Data from 7FF9 to 7FFF (7 bytes)
-_DATA_7FF9_:
-.db $00, $00, $00, $01, $22, $00, $6C
+MusicData_6c48:
+.db 🎵B7, 6, 🎵C7, 🎵D8, 🎵G♯7, 🎵A7, 🎵B7, 🎵C7, 🎵F♯7, 🎵B7, 🎵G7, 🎵E7, 🎵A7, 🎵G7, 12, 🎵F♯7, 🎵E7, 6, 🎵A7, 🎵F♯7, 🎵D7, 🎵E7, 🎵A7, 🎵F♯7, 🎵D7, 🎵B7, 🎵G7, 🎵A7, 🎵G7, 🎵F♯7, 24, 🎵B7, 6, 🎵C7, 🎵D8, 🎵G♯7, 🎵A7, 🎵B7, 🎵C7, 🎵F♯7, 🎵G7, 🎵B7, 🎵A7, 🎵G7, 🎵F♯7, 🎵A7, 🎵G7, 🎵F♯7, 🎵E7, 🎵A7, 🎵F♯7, 🎵D7, 🎵E7, 🎵A7, 🎵F♯7, 🎵D7, 🎵E7, 🎵A7, 🎵F♯7, 🎵D7, 🎵E7, 24, 🎵A7, 6, 🎵B7, 🎵C7, 🎵F7, 42
+  SoundKeyUp()
+.db 12, 🎵G7, 12, 🎵F7, 🎵E7, 48
+  SoundSustain()
+.db 48
+  SoundChangeVolume(-1)
+.db 🎵A7, 6, 🎵B7, 🎵C7, 🎵F7, 24
+  SoundKeyUp()
+.db 6, 🎵D8, 12, 🎵C7, 🎵B7, 24
+  SoundSustain()
+.db 48
+  SoundChangeVolume(+1)
+.db 🎵D♯8, 6, 🎵C7, 🎵D8, 🎵B7, 🎵C7, 🎵A7, 🎵G♯7, 🎵A7, 🎵B7, 48, 🎵G♯7, 6, 🎵A7, 🎵B7, 🎵G♯7, 🎵A7, 🎵B7, 🎵G♯7, 🎵A7, 🎵A7, 🎵B7, 🎵C7, 🎵A7, 🎵B7, 🎵C7, 🎵A7, 🎵B7, 🎵B7, 🎵C7, 🎵D8, 🎵B7, 🎵C7, 🎵D8, 🎵B7, 🎵C7, 🎵D8, 🎵D♯8, 🎵C7, 🎵D8, 🎵B7, 🎵C7, 🎵A7, 🎵B7, 🎵G♯7, 🎵A7, 🎵B7, 🎵G♯7, 🎵A7, 🎵B7, 🎵G♯7, 🎵A7, 🎵A7, 🎵B7, 🎵C7, 🎵A7, 🎵B7, 🎵C7, 🎵A7, 🎵B7, 🎵D♯8, 🎵C7, 🎵D8, 🎵B7, 🎵G♯7, 18, 🎵A7, 6, 48
+  SoundJumpConditional1(MusicData_6bfd, MusicData_6cf2)
+; data ends at $6cf1
 
+MusicData_6cf2:
+  SoundChangeVolume(+1)
+  SoundCall(MusicData_6d47)
+.db 🎵A7
+  SoundChangeVolume(-1)
+  SoundJumpConditional1(MusicData_6cff, MusicData_6cf2)
+; data ends at $6cfe
+
+MusicData_6cff:
+  SoundCall(MusicData_6dd8)
+.db 24
+  SoundJump(MusicData_6bf2)
+; data ends at $6d05
+
+MusicData_6d06:
+.db 🎵A7, 6, 🎵E7, 🎵C7, 🎵E7, 🎵B7, 🎵E7, 🎵A7, 🎵E7, 🎵G♯7, 🎵E7, 🎵B7, 🎵E7, 🎵A7, 🎵E7, 🎵G♯7, 🎵E7, 🎵G7, 🎵D7, 🎵B7, 🎵D7, 🎵A7, 🎵D7, 🎵G7, 🎵D7, 🎵F♯7, 🎵D7, 🎵G7, 🎵D7, 🎵A7, 🎵D7, 🎵G7, 🎵D7, 🎵A7, 🎵E7, 🎵C7, 🎵E7, 🎵B7, 🎵E7, 🎵A7, 🎵E7, 🎵D8, 🎵E7, 🎵B7, 🎵E7, 🎵G♯7, 🎵E7, 🎵B7, 🎵E7, 🎵G7, 🎵D7, 🎵B7, 🎵D7, 🎵A7, 🎵D7, 🎵C7, 🎵D7, 🎵B7, 🎵D7, 🎵G7, 🎵D7, 🎵F♯7, 🎵D7, 🎵G7
+  SoundReturn
+; data ends at $6d46
+
+MusicData_6d47:
+.db 🎵D♯8, 4, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵C7, 🎵A7, 🎵F7, 🎵C7, 🎵A7, 🎵F7, 🎵B7, 🎵G7, 🎵E7, 🎵E7, 🎵G7, 🎵B7, 🎵D7, 🎵F7, 🎵A7, 🎵C7, 🎵A7, 🎵C7, 🎵E7, 🎵A7, 🎵C7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵F7, 🎵A7, 🎵C7, 🎵D♯8, 🎵D8, 🎵C7, 🎵B7, 🎵C7, 🎵B7, 🎵A7, 🎵B7, 🎵C7, 🎵B7, 🎵C7, 🎵D8, 🎵D♯8, 🎵D8, 🎵C7, 🎵B7, 🎵C7, 🎵B7, 🎵A7, 🎵G7, 🎵F7, 🎵E7, 🎵G7, 🎵B7, 🎵E7, 🎵G7, 🎵B7, 🎵E7, 🎵G7, 🎵B7, 🎵E7, 🎵G7, 🎵B7, 🎵D7, 🎵F♯7, 🎵A7, 🎵D7, 🎵F♯7, 🎵A7, 🎵D7, 🎵F♯7, 🎵A7, 🎵D7, 🎵F♯7, 🎵A7, 🎵F♯7, 🎵A7, 🎵C7, 🎵F♯7, 🎵A7, 🎵C7, 🎵F♯7, 🎵A7, 🎵C7, 🎵F♯7, 🎵A7, 🎵C7, 🎵E7, 🎵G7, 🎵B7, 🎵E7, 🎵G7, 🎵B7, 🎵E7, 🎵G7, 🎵B7, 🎵C7, 🎵B7
+  SoundReturn
+; data ends at $6dd7
+
+MusicData_6dd8:
+.db 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D♯8, 🎵C7, 🎵A7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵D8, 🎵B7, 🎵G7, 🎵A7, 🎵F7, 🎵A7, 🎵C7, 🎵A7, 🎵C7, 🎵D8, 🎵C7, 🎵B7, 🎵A7, 🎵B7, 🎵A7, 🎵G♯7, 18, 🎵A7, 6
+  SoundReturn
+; data ends at $6e00
+
+MusicData_6e01:
+  SoundEnvelope(224, 4, 32, 8, 7) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(8, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 48
+  SoundKeyUp()
+  SoundKeyUp()
+  SoundKeyUp()
+.db 🎵A6, 12, 🎵E6, 🎵A6, 🎵C6, 🎵B6, 🎵G♯6, 🎵E6, 🎵G♯6, 🎵G6, 🎵B6, 🎵D7, 🎵G6, 🎵B6, 🎵D6, 🎵F♯6, 🎵B6, 🎵A6, 6, 🎵E6, 🎵A6, 🎵B6, 🎵C6, 🎵B6, 🎵A6, 🎵E6, 🎵B6, 🎵A6, 🎵G♯6, 🎵A6, 🎵G♯6, 🎵E6, 🎵D6, 🎵E6, 🎵D7, 🎵F♯7, 🎵D7, 🎵C6, 🎵B6, 🎵A6, 🎵B6, 🎵D7, 🎵A6, 🎵B6, 🎵C6, 🎵A6, 🎵F♯6, 🎵G6, 🎵A6, 🎵F♯6, 🎵A6, 24, 🎵B6, 🎵E6, 🎵G♯6, 🎵G6, 12, 🎵E6, 🎵C6, 🎵A6, 🎵F♯6, 6, 🎵D6, 🎵A6, 🎵F♯6, 🎵B6, 🎵G6, 🎵D6, 🎵G6, 🎵B6, 48
+  SoundJumpConditional2(MusicData_6e5d, MusicData_6ee1)
+; data ends at $6e5c
+
+MusicData_6e5d:
+  SoundKeyUp()
+.db 48, 🎵G6, 6, 🎵B6, 🎵G6, 🎵E6, 🎵D6, 12, 12, 🎵A6, 🎵D6, 🎵A6, 🎵D6, 🎵G6, 🎵A6, 🎵A6, 24, 🎵E6, 6, 🎵G♯6, 🎵B6, 🎵E6, 🎵A6, 🎵F♯6, 🎵D6, 🎵F♯6, 🎵E6, 🎵B6, 🎵G6, 🎵E6, 🎵D6, 🎵A6, 🎵F♯6, 🎵D6, 🎵A6, 12, 🎵D6, 🎵A6, 🎵D6, 🎵A6, 🎵D6, 🎵A6, 24, 18, 🎵F6, 42
+  SoundKeyUp()
+.db 12, 🎵C5, 12, 🎵A♯5, 🎵A5, 48
+  SoundSustain()
+.db 48, 🎵A6, 12, 6, 🎵F6, 24
+  SoundKeyUp()
+.db 6
+  SoundChangeVolume(-1)
+.db 🎵F6, 12, 🎵E6, 🎵G6, 24
+  SoundSustain()
+.db 48
+  SoundChangeVolume(+1)
+.db 🎵A6, 12, 🎵G6, 🎵F6, 🎵E6, 🎵E6, 48, 36, 6, 🎵C5, 🎵F6, 36, 6, 🎵D6
+  SoundSetVibrato(20, 1, 4, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵G6, 36, 6, 🎵E6
+  SoundSetVibrato(20, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵D7, 🎵B6, 🎵C6, 🎵A6, 🎵B6, 🎵G6, 🎵A6, 🎵F♯6
+  SoundSetVibrato(20, 1, 4, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵G♯6, 36, 6, 🎵E6, 🎵A6, 48, 12, 🎵G6, 🎵E6, 18, 6, 48
+  SoundJumpConditional2(MusicData_6e0c, MusicData_6ee1)
+; data ends at $6ee0
+
+MusicData_6ee1:
+  SoundChangeVolume(-1)
+.db 🎵A6, 4, 🎵E6, 🎵A6, 🎵C6, 🎵A6, 🎵C6, 🎵E7, 🎵C6, 🎵A6, 🎵C6, 🎵A6, 🎵E6, 🎵D7, 🎵B6, 🎵G6, 🎵B5, 🎵D6, 🎵F♯6, 🎵G6, 🎵B6, 🎵G6, 🎵D7, 🎵B6, 🎵G6, 🎵F6, 🎵F6, 🎵F6, 🎵F6, 🎵A5, 🎵C5, 🎵E6, 🎵G6, 🎵B6, 🎵D7, 🎵B6, 🎵G6, 🎵A6, 🎵D7, 🎵C6, 🎵A6, 🎵F6, 🎵D6, 🎵A6, 🎵G6, 🎵E6, 🎵C5, 🎵E6, 🎵A6, 🎵A6, 🎵G6, 🎵A6, 🎵A6, 🎵E6, 🎵A6, 🎵C6, 🎵A6, 🎵C6, 🎵E7, 🎵C6, 🎵E7, 🎵B6, 🎵G7, 🎵F7, 🎵D7, 🎵B6, 🎵G6, 🎵F6, 🎵D6, 🎵F6, 🎵G6, 🎵B6, 🎵D7, 🎵C6, 🎵A6, 🎵F6, 🎵C6, 🎵B6, 🎵A6, 🎵G6, 🎵A6, 🎵G6, 🎵F6, 🎵E6, 🎵A6, 🎵G♯6, 🎵E6, 🎵G♯6, 🎵D7, 🎵C6, 🎵B6, 🎵G6, 🎵D6, 🎵G6, 🎵F6, 🎵C5, 🎵F6, 🎵B6, 🎵G6, 🎵E6, 🎵E6, 🎵G6, 🎵B6, 🎵E7, 12, 4, 🎵D7, 🎵B6, 🎵A6, 🎵F♯6, 🎵D6, 🎵D6, 🎵F♯6, 🎵A6, 🎵D7, 🎵C6, 🎵A6, 🎵A6, 🎵F♯6, 🎵D6, 🎵F♯6, 🎵A6, 🎵C6, 🎵D♯7, 🎵C6, 🎵A6, 🎵F♯6, 🎵A6, 🎵F♯6, 🎵D♯6, 🎵C5, 🎵D♯6, 🎵B6, 🎵G6, 🎵E6, 🎵E6, 🎵G6, 🎵B6, 🎵B6, 🎵C6, 🎵D7, 🎵E7, 🎵D7, 🎵C6
+  SoundChangeVolume(+1)
+  SoundJumpConditional2(MusicData_6f7a, MusicData_6ee1)
+; data ends at $6f79
+
+MusicData_6f7a:
+.db 🎵A6, 🎵A6, 🎵B6, 🎵C6, 🎵B6, 🎵A6, 🎵E7, 12, 🎵D7, 4, 🎵C6, 🎵B6, 🎵G6, 🎵G6, 🎵A6, 🎵B6, 🎵A6, 🎵G6, 🎵D7, 12, 4, 🎵C6, 🎵B6, 🎵F6, 🎵A6, 🎵B6, 🎵C6, 🎵D7, 🎵C6, 🎵F♯6, 🎵A6, 🎵B6, 🎵C6, 🎵D7, 🎵C6, 🎵B6, 18, 🎵C6, 6, 24
+  SoundJump(MusicData_6e01)
+; data ends at $6fa4
+
+MusicData_6fa5:
+  SoundEnvelope(224, 4, 32, 2, 7) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(16, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 1
+  SoundCall(MusicData_6d06)
+.db 🎵D7, 5, 🎵C7, 36, 6, 🎵D8, 🎵B7, 48
+  SoundSetVibrato(20, 1, 4, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵D6, 12, 🎵B5, 🎵G5, 🎵B5, 🎵F♯6, 🎵D6, 🎵A5, 🎵D6
+  SoundSetVibrato(16, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵D♯8, 🎵C7, 6, 🎵D8, 🎵D♯8, 12, 🎵D8, 🎵D♯8, 🎵D8, 🎵B7, 🎵G♯7, 🎵B7, 6, 🎵C7, 🎵D8, 🎵G♯7, 🎵C7, 🎵D8, 🎵D♯8, 🎵C7, 🎵A7, 🎵B7, 🎵C7, 🎵A7, 🎵D8, 🎵C7, 🎵B7, 🎵C7, 🎵D8, 48
+  SoundJumpConditional2(MusicData_6ff3, MusicData_7060)
+; data ends at $6ff2
+
+MusicData_6ff3:
+  SoundKeyUp()
+.db 96
+  SoundSetVibrato(20, 1, 4, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵E6, 12, 🎵F♯6, 🎵E6, 🎵F♯6
+  SoundSetVibrato(16, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵D8, 6, 🎵B7, 🎵C7, 🎵B7, 🎵A7, 24
+  SoundKeyUp()
+.db 96
+  SoundSetVibrato(20, 1, 4, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵E6, 12, 🎵F♯6, 🎵E6, 🎵F♯6, 🎵E6, 🎵F♯6, 🎵A6, 24
+  SoundSustain()
+  SoundSetVibrato(1, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 60
+  SoundChangeVolume(-1)
+  SoundSetVibrato(16, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 12, 🎵E7, 12, 🎵D7, 🎵C♯7, 96
+  SoundKeyUp()
+.db 48, 🎵A7, 12, 🎵G7, 🎵D7, 72
+  SoundChangeVolume(+1)
+.db 🎵C7, 6, 🎵A7, 🎵B7, 🎵G7, 🎵A7, 🎵E7, 🎵E7, 🎵F7, 🎵G♯7, 48
+  SoundKeyUp()
+.db 96
+  SoundKeyUp()
+.db 48, 🎵G8, 6, 🎵rest, 🎵E8, 🎵G8, 🎵D♯8, 🎵E8, 🎵D8, 🎵D♯8
+  SoundKeyUp()
+.db 96, 🎵C6, 12, 🎵B6, 🎵G♯6, 18, 🎵C6, 6, 48
+  SoundJumpConditional2(MusicData_6fb0, MusicData_7060)
+; data ends at $705f
+
+MusicData_7060:
+  SoundKeyUp()
+.db 1
+  SoundChangeVolume(+1)
+  SoundCall(MusicData_6d47)
+.db 🎵A7, 3
+  SoundChangeVolume(-1)
+  SoundJumpConditional2(MusicData_7070, MusicData_7060)
+; data ends at $706f
+
+MusicData_7070:
+  SoundKeyUp()
+.db 1
+  SoundCall(MusicData_6dd8)
+.db 23
+  SoundJump(MusicData_6fa5)
+; data ends at $7078
+
+
+Song84_7079:
+.db 3 ; channels
+  ChannelHeader $80, PSG0, 2, MusicData_7095, -24, $00, 11, 2
+  ChannelHeader $80, PSG1, 2, MusicData_70e3, -24, $00, 11, 2
+  ChannelHeader $80, PSG2, 2, MusicData_7130, -24, $00, 6, 2
+
+MusicData_7095:
+  SoundEnvelope(128, 10, 100, 5, 50) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(10, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵A7, 12, 🎵F♯7, 🎵A7, 🎵D8, 🎵C8, 24, 🎵F♯7, 🎵A7, 36, 🎵B7, 12, 🎵A7, 48, 🎵E7, 12, 🎵F♯7, 🎵G7, 🎵E7, 🎵C8, 24, 🎵B7, 12, 🎵A7, 🎵F♯7, 48
+  SoundKeyUp()
+.db 12, 12, 🎵G7, 🎵A7, 🎵B7, 🎵G7, 🎵B7, 🎵D♯8, 🎵D8, 24, 🎵C8, 12, 🎵B7, 🎵A7, 🎵F♯7, 🎵A7, 🎵C8, 🎵B7, 48, 🎵E7, 12, 🎵F♯7, 🎵G7, 🎵E7, 🎵C♯7, 24, 🎵E7
+  SoundEnvelope(64, 7, 10, 3, 2) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵B6, 48, 🎵B7, 🎵D8
+  SoundSustain()
+.db 48
+  SoundEnd
+; data ends at $70e2
+
+MusicData_70e3:
+  SoundEnvelope(64, 7, 20, 3, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(10, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵D6, 36, 🎵F♯6, 12, 🎵G6, 🎵C♯7, 🎵A6, 🎵F♯6, 🎵A6, 24, 🎵G6, 12, 🎵F♯6, 🎵E6, 🎵G♯6, 🎵A6, 🎵B6, 🎵E6, 24, 🎵B6, 12, 🎵C♯7, 🎵A6, 24, 🎵F♯6, 12, 🎵G6, 🎵D6, 24, 24, 🎵B6, 🎵G6, 🎵G6, 🎵D6, 12, 🎵E6, 🎵B6, 24, 🎵A6, 🎵F♯6, 🎵E6, 🎵D6, 🎵E6, 12, 🎵F♯6, 🎵E6, 24, 🎵G6, 🎵A6, 12, 🎵F♯6, 🎵E6, 24
+  SoundEnvelope(64, 7, 10, 3, 2) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵B6, 48, 🎵D7, 🎵F♯7
+  SoundSustain()
+.db 48
+  SoundEnd
+; data ends at $712f
+
+MusicData_7130:
+  SoundEnvelope(128, 10, 100, 5, 50) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(10, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵D7, 36, 🎵F♯7, 12, 🎵E7, 🎵G7, 🎵A7, 🎵D7, 🎵E7, 🎵F♯7, 🎵C♯7, 🎵D7, 🎵E7, 24, 🎵C8, 12, 🎵D8, 🎵G7, 🎵B7, 🎵D♯8, 🎵D8, 🎵A7, 🎵G7, 🎵F♯7, 🎵E7, 🎵A7, 🎵C8, 🎵G8, 🎵F♯8, 🎵D♯8, 🎵C8, 🎵D8, 🎵D♯8, 🎵G7, 🎵E7, 🎵D8, 🎵C8, 🎵B7, 24, 🎵A7, 12, 🎵G7, 🎵C♯7, 🎵D7, 🎵F♯7, 🎵A7, 🎵D8, 24, 🎵D♯8, 12, 🎵D8, 🎵G7, 🎵B7, 🎵D♯8, 🎵D8, 🎵C8, 24, 🎵A7
+  SoundEnvelope(64, 7, 10, 3, 2) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵D7, 48, 🎵G7, 🎵A7
+  SoundSustain()
+.db 48
+  SoundEnd
+; data ends at $7181
+
+
+Song85_7182:
+.db 3 ; channels
+  ChannelHeader $80, PSG0, 2, MusicData_719e, -24, $00, 6, 2
+  ChannelHeader $80, PSG1, 2, MusicData_71bf, -24, $00, 6, 2
+  ChannelHeader $80, PSG2, 2, MusicData_71df, -24, $00, 6, 2
+
+MusicData_719e:
+  SoundEnvelope(96, 8, 50, 8, 7) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(5, 1, 1, 4) ; Delay, delta, delta frames, flip frames
+.db 🎵A6, 12, 🎵C♯7, 🎵E7, 🎵G♯6, 🎵B6, 🎵G♯6
+  SoundEnvelope(96, 8, 16, 4, 7) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 2, 4) ; Delay, delta, delta frames, flip frames
+.db 2, 🎵A6, 24
+  SoundEnd
+; data ends at $71be
+
+MusicData_71bf:
+  SoundEnvelope(192, 32, 16, 6, 5) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(1, 1, 1, 4) ; Delay, delta, delta frames, flip frames
+.db 🎵E6, 12, 🎵A5, 🎵C♯6, 🎵B5, 🎵D6, 🎵F6
+  SoundEnvelope(192, 32, 16, 2, 5) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 2, 4) ; Delay, delta, delta frames, flip frames
+.db 🎵E6, 24
+  SoundEnd
+; data ends at $71de
+
+MusicData_71df:
+  SoundEnvelope(144, 10, 16, 6, 5) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 2, 4) ; Delay, delta, delta frames, flip frames
+.db 🎵C♯7, 24, 🎵A7, 🎵F7, 12, 🎵B7
+  SoundEnvelope(144, 16, 16, 6, 5) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 2, 4) ; Delay, delta, delta frames, flip frames
+.db 🎵A7, 24
+  SoundEnd
+; data ends at $71fd
+
+
+Song86_71FE:
+.db 3 ; channels
+  ChannelHeader $80, PSG0, 3, MusicData_721a, -24, $00, 5, 2
+  ChannelHeader $80, PSG1, 3, MusicData_74ba, -12, $00, 2, 4
+  ChannelHeader $80, PSG2, 3, MusicData_72a0, -24, $00, 5, 2
+
+MusicData_721a:
+  SoundEnvelope(200, 2, 48, 4, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(24, 1, 2, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7328)
+  SoundJumpConditional2(MusicData_722d, MusicData_7260)
+; data ends at $722c
+
+MusicData_722d:
+.db 🎵D7, 30
+  SoundKeyUp()
+.db 18
+  SoundEnvelope(216, 32, 16, 4, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7394)
+  SoundJumpConditional2(MusicData_7244, MusicData_7260)
+; data ends at $7243
+
+MusicData_7244:
+.db 🎵D7, 24
+  SoundEnvelope(200, 8, 24, 3, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_73d5)
+  SoundJumpConditional2(MusicData_7259, MusicData_725e)
+; data ends at $7258
+
+MusicData_7259:
+  SoundKeyUp()
+.db 6
+  SoundJump(MusicData_721a)
+; data ends at $725d
+
+MusicData_725e:
+.db 🎵A7, 6
+  SoundEnvelope(192, 5, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_740c)
+  SoundEnvelope(192, 5, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(16, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7432)
+  SoundEnvelope(248, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7447)
+  SoundJumpConditional2(MusicData_728f, MusicData_727c)
+; data ends at $728e
+
+MusicData_7260:
+  SoundEnvelope(192, 5, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_740c)
+  SoundEnvelope(192, 5, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(16, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7432)
+  SoundEnvelope(248, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7447)
+  SoundJumpConditional2(MusicData_728f, MusicData_727c)
+; data ends at $728e
+
+MusicData_728f:
+  SoundEnvelope(200, 8, 12, 3, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_74a4)
+  SoundJump(MusicData_721a)
+; data ends at $729f
+
+MusicData_72a0:
+  SoundKeyUp()
+.db 2
+  SoundEnvelope(200, 2, 48, 4, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(24, 1, 2, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7328)
+  SoundJumpConditional2(MusicData_72b5, MusicData_72e8)
+; data ends at $72b4
+
+MusicData_72b5:
+.db 🎵D7, 30
+  SoundKeyUp()
+.db 18
+  SoundEnvelope(216, 32, 16, 4, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7394)
+  SoundJumpConditional2(MusicData_72cc, MusicData_72e8)
+; data ends at $72cb
+
+MusicData_72cc:
+.db 🎵D7, 24
+  SoundEnvelope(200, 8, 24, 3, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_73d5)
+  SoundJumpConditional2(MusicData_72e1, MusicData_72e6)
+; data ends at $72e0
+
+MusicData_72e1:
+  SoundKeyUp()
+.db 6
+  SoundJump(MusicData_72a2)
+; data ends at $72e5
+
+MusicData_72e6:
+.db 🎵A7, 6
+  SoundEnvelope(192, 5, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_740c)
+  SoundEnvelope(192, 5, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(16, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7432)
+  SoundEnvelope(248, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7447)
+  SoundJumpConditional2(MusicData_7317, MusicData_7304)
+; data ends at $7316
+
+MusicData_72e8:
+  SoundEnvelope(192, 5, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_740c)
+  SoundEnvelope(192, 5, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(16, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7432)
+  SoundEnvelope(248, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_7447)
+  SoundJumpConditional2(MusicData_7317, MusicData_7304)
+; data ends at $7316
+
+MusicData_7317:
+  SoundEnvelope(200, 8, 12, 3, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundCall(MusicData_74a4)
+  SoundJump(MusicData_72a2)
+; data ends at $7327
+
+MusicData_7328:
+.db 🎵A6, 9, 🎵D7, 3, 🎵E7, 🎵G7, 🎵A7, 30, 🎵A6, 9, 🎵D7, 3, 🎵E7, 🎵G7, 🎵A7, 🎵G7, 27, 🎵A6, 9, 🎵D7, 3, 🎵E7, 🎵G7, 🎵A7, 27, 🎵B7, 3, 🎵G7, 🎵A7, 🎵F♯7, 🎵G7, 🎵F♯7, 🎵E7, 🎵D7, 🎵E7, 27, 🎵A6, 12, 🎵D7, 3, 🎵E7, 🎵G7, 🎵A7, 27, 🎵A6, 12, 🎵D7, 3, 🎵E7, 🎵A7, 🎵G7, 27, 🎵A6, 12, 🎵G7, 3, 🎵F♯7, 🎵E7, 🎵D7, 🎵E7, 🎵D7, 🎵G6, 6, 🎵A6, 🎵D7, 🎵E7, 3, 🎵C♯7, 🎵D7, 🎵E7, 6, 🎵D7, 3, 🎵C♯7, 🎵B6, 🎵A6, 24, 6, 🎵G7, 24, 🎵F♯7, 6, 🎵E7, 3, 🎵C♯7, 9, 🎵A7, 18, 🎵G7, 6, 🎵F♯7, 🎵D7, 🎵E7, 🎵C♯7, 🎵D7, 18, 🎵A6, 6, 🎵G6, 3, 🎵A6, 🎵B6, 🎵C♯7, 🎵D7, 🎵A6, 🎵E7, 6
+  SoundReturn
+; data ends at $7393
+
+MusicData_7394:
+.db 🎵G7, 3, 🎵B7, 🎵G7, 🎵E7, 21, 🎵D7, 6, 🎵E7, 🎵G7, 🎵C♯7, 48, 🎵G7, 3, 🎵B7, 🎵G7, 🎵E7, 21, 🎵D7, 6, 🎵E7, 🎵A7, 🎵C8, 48, 🎵G7, 3, 🎵B7, 🎵G7, 🎵E7, 🎵D7, 🎵C♯7, 🎵D7, 🎵E7, 27, 🎵C♯7, 3, 🎵E7, 🎵C♯7, 🎵A6, 🎵F♯6, 🎵E6, 🎵F♯6, 🎵A6, 27, 🎵D7, 3, 🎵E7, 🎵B6, 🎵A7, 6, 🎵G7, 3, 🎵D7, 🎵E7, 🎵F♯7, 12, 🎵E7, 6, 🎵G7, 3, 🎵E7, 🎵C♯7, 6, 🎵A6
+  SoundReturn
+; data ends at $73d4
+
+MusicData_73d5:
+.db 🎵F♯7, 3, 🎵G7, 🎵A7, 🎵A7, 🎵D8, 36, 🎵C7, 6, 🎵A7, 3, 🎵C7, 🎵A7, 36, 🎵E7, 3, 🎵F♯7, 🎵G7, 🎵A7, 🎵A7, 36, 3, 🎵C7, 🎵A7, 🎵G7, 🎵A7, 36, 🎵D7, 3, 🎵E7, 🎵F♯7, 🎵D7, 🎵E7, 18, 🎵F♯7, 6, 🎵G7, 🎵E7, 🎵A7, 🎵A7, 🎵A7, 36
+  SoundKeyUp()
+.db 12, 🎵A7, 18, 🎵C7, 6, 🎵D8, 🎵A7, 🎵C7, 12, 🎵D♯8, 42
+  SoundReturn
+; data ends at $740b
+
+MusicData_740c:
+.db 🎵D7, 15, 🎵E7, 3, 🎵F♯7, 🎵G7, 🎵A7, 6, 🎵F♯7, 🎵B7, 🎵G7, 🎵F♯7, 18, 🎵G7, 3, 🎵F♯7, 🎵E7, 24, 🎵D7, 15, 🎵E7, 3, 🎵F♯7, 🎵G7, 🎵A7, 6, 🎵F♯7, 🎵B7, 🎵G7, 🎵A7, 12, 🎵B7, 6, 🎵F♯7, 🎵G7, 12, 🎵E7
+  SoundReturn
+; data ends at $7431
+
+MusicData_7432:
+.db 🎵D7, 18, 🎵A7, 3, 🎵G7, 🎵E7, 18, 🎵A7, 3, 🎵G7, 🎵D7, 18, 🎵B7, 3, 🎵G7, 🎵E7, 18, 🎵A7, 3, 🎵G7
+  SoundReturn
+; data ends at $7446
+
+MusicData_7447:
+.db 🎵D7, 6, 🎵F♯7, 3, 🎵G7, 🎵E7, 6, 🎵A7, 3, 🎵G7, 🎵D7, 6, 🎵F♯7, 3, 🎵G7, 🎵E7, 6, 🎵A7, 3, 🎵G7, 🎵D7, 6, 🎵F♯7, 3, 🎵G7, 🎵A7, 6, 🎵B7, 3, 🎵C8, 🎵D7, 6, 🎵F♯7, 3, 🎵G7, 🎵A7, 🎵B7, 🎵C8, 6, 🎵D7, 🎵F♯7, 3, 🎵G7, 🎵A7, 6, 🎵B7, 3, 🎵C8, 🎵D7, 6, 🎵F♯7, 3, 🎵G7, 🎵A7, 🎵B7, 🎵C8, 6, 🎵D8, 🎵A7, 3, 🎵B7, 🎵G7, 6, 🎵A7, 3, 🎵F♯7, 🎵G7, 6, 🎵A7, 3, 🎵F♯7, 🎵D7, 12, 🎵G7, 6, 🎵E7, 3, 🎵C♯7, 🎵C♯7, 6, 🎵E7, 3, 🎵C♯7, 🎵D7, 6, 🎵F♯7, 3, 🎵D7, 🎵B6, 🎵C♯7, 🎵D7, 🎵E7
+  SoundReturn
+; data ends at $74a3
+
+MusicData_74a4:
+.db 🎵D7, 3, 🎵F♯7, 🎵B7, 🎵G7, 🎵E7, 🎵A7, 🎵C8, 🎵A7, 🎵B7, 🎵G7, 🎵C8, 🎵A7, 🎵C8, 🎵D♯8, 🎵F♯8, 🎵D8, 🎵D8, 36
+  SoundKeyUp()
+.db 12
+  SoundReturn
+; data ends at $74b9
+
+MusicData_74ba:
+  SoundEnvelope(255, 16, 16, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundSustain()
+.db 28, 🎵A6, 8, 🎵F♯6, 🎵D6, 4, 🎵C♯6, 🎵A5
+  SoundKeyUp()
+.db 24, 🎵F♯6, 8, 🎵B6, 🎵D6, 🎵E6, 12
+  SoundKeyUp()
+.db 🎵D7, 8, 🎵C♯7, 🎵F♯6, 🎵A6, 🎵F♯6, 4, 🎵D6, 🎵E6, 24
+  SoundKeyUp()
+.db 40, 🎵F♯6, 4, 🎵A6, 🎵C♯7, 🎵E7, 🎵G7, 12
+  SoundKeyUp()
+.db 🎵A6, 4, 🎵C♯7, 🎵G7, 🎵F♯7, 🎵C♯7, 12, 🎵D7, 6, 🎵B6, 🎵C♯7, 🎵G6, 🎵A6, 🎵C♯7, 🎵A6, 9, 🎵D7, 15, 🎵F♯6, 6
+  SoundKeyUp()
+.db 18
+  SoundSustain()
+.db 6, 🎵E7, 24, 🎵D7, 6, 🎵C♯7, 3, 🎵A6, 9, 🎵F♯6, 6, 🎵A6, 12, 🎵G6, 6, 🎵F♯6, 3, 🎵G6, 🎵A6, 6, 🎵B6, 🎵A6, 🎵D6, 18, 🎵F♯6, 6, 🎵E6, 3, 🎵F♯6, 🎵G6, 🎵E6, 🎵C♯6, 🎵E6, 🎵G6, 🎵B6
+  SoundJumpConditional2(MusicData_752a, MusicData_75f8)
+; data ends at $7529
+
+MusicData_752a:
+.db 🎵A6, 48
+  SoundEnvelope(232, 16, 32, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(16, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 24, 🎵G7, 3, 🎵B7, 🎵G7, 🎵E7, 15
+  SoundSustain()
+.db 6, 🎵A6, 🎵C♯7, 🎵E7, 🎵A7, 24, 🎵E7, 3, 🎵G7, 🎵E7, 🎵C♯7, 21, 🎵F♯6, 6, 🎵A6, 🎵D7, 🎵C♯7, 18, 🎵F♯6, 3, 🎵G6, 🎵A6, 🎵F♯6, 🎵D6, 18, 🎵E7, 3, 🎵D7, 🎵B6, 🎵D7, 🎵B6, 🎵A6, 🎵G♯6, 🎵G6, 12, 🎵C♯6, 3, 🎵E6, 🎵G6, 🎵B6, 6, 🎵E7, 3, 🎵B7, 🎵G7, 🎵E7, 🎵C♯7, 🎵E7, 🎵A7, 🎵G7, 27, 🎵G6, 3, 🎵B6, 🎵D7, 🎵F♯7, 6, 🎵D7, 3, 🎵A7, 6, 🎵F♯7, 12, 🎵C♯7, 6, 🎵E7, 3, 🎵C♯7, 🎵A6, 6, 🎵F♯6
+  SoundJumpConditional2(MusicData_758c, MusicData_75f8)
+; data ends at $758b
+
+MusicData_758c:
+.db 🎵A6, 24
+  SoundEnvelope(160, 4, 12, 1, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 12
+  SoundTranspose(-12)
+  SoundSustain()
+.db 12, 🎵F♯6, 3, 🎵G6, 🎵A6, 🎵B6, 🎵D7, 6
+  SoundKeyUp()
+.db 18
+  SoundSustain()
+.db 12, 🎵C♯7, 6, 🎵B6, 3, 🎵C♯7, 🎵A6, 6
+  SoundKeyUp()
+.db 18
+  SoundSustain()
+.db 12, 🎵F♯6, 3, 🎵G6, 🎵A6, 🎵E6, 🎵B6, 6
+  SoundKeyUp()
+.db 18
+  SoundSustain()
+.db 6, 🎵C♯7, 3, 🎵D7, 🎵C♯7, 🎵A6, 9, 🎵F♯6, 6
+  SoundKeyUp()
+.db 18, 🎵G6, 6, 🎵G5, 🎵G5, 🎵A♯6, 3, 🎵D7, 🎵C♯7, 5, 🎵A♯6, 7, 🎵E7, 6, 🎵F♯7, 5, 1
+  SoundSustain()
+.db 6, 🎵A5, 🎵A5, 🎵A7, 🎵F♯7, 🎵D7, 🎵A5, 🎵A5, 🎵D7, 🎵D6, 🎵D6, 🎵G7, 🎵F♯7, 🎵D6, 🎵E7, 🎵E6, 🎵C8, 18, 🎵A5, 6, 12
+  SoundKeyUp()
+  SoundTranspose(+12)
+  SoundJumpConditional2(MusicData_74ba, MusicData_75f8)
+; data ends at $75f7
+
+MusicData_75f8:
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundTranspose(-12)
+.db 🎵A6, 15, 🎵F♯6, 3, 🎵A6, 🎵B6, 🎵A6, 6, 🎵F♯6, 🎵E7, 🎵C♯7, 🎵B6, 🎵A6, 3, 🎵D6, 🎵C♯6, 6, 🎵A5, 🎵A6, 3, 3, 🎵B6, 🎵B6, 🎵G6, 🎵G6, 🎵A6, 🎵A6, 🎵A6, 15, 🎵E6, 3, 🎵G6, 🎵E6, 🎵C♯6, 6, 🎵E6, 🎵A5, 🎵C♯6, 🎵F♯7, 12, 🎵D7, 6, 🎵G7, 🎵C♯7, 12, 🎵A6
+  SoundEnvelope(248, 40, 53, 8, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵F♯6, 6, 🎵D6, 3, 🎵F♯6, 🎵A6, 🎵F♯6, 🎵D7, 🎵C♯7, 🎵B6, 6, 🎵G6, 3, 🎵E6, 🎵D7, 🎵C♯7, 🎵E7, 🎵D7, 🎵A6, 6, 🎵F♯6, 3, 🎵A6, 6, 🎵A5, 3, 🎵C♯6, 🎵E6, 🎵B5, 🎵D6, 🎵G6, 🎵B6, 🎵D7, 🎵C6, 🎵B6, 🎵G6, 🎵A6, 🎵A6, 🎵C♯7, 🎵E7, 🎵C♯7, 🎵C♯7, 🎵D7, 🎵B6, 🎵A6, 🎵A6, 🎵C♯7, 🎵E7, 🎵C♯7, 🎵C♯7, 🎵D7, 🎵B6, 🎵B7, 🎵G7, 🎵A7, 🎵F♯7, 🎵D6, 🎵F♯6, 🎵G6, 🎵A6, 🎵D7, 🎵B6, 🎵C♯7, 🎵A6, 🎵B6, 🎵G6, 🎵F♯6, 🎵A6, 🎵D6, 🎵F♯6, 🎵A6, 🎵F♯6, 🎵D7, 🎵C♯7, 🎵F♯7, 🎵E7, 🎵A7, 🎵F♯7, 🎵D7, 🎵G7, 🎵E7, 🎵C♯7, 🎵E7, 🎵A6, 🎵A7, 6, 🎵D7, 3, 🎵E7, 🎵D7, 6, 🎵F♯6, 3, 🎵A6, 🎵D7, 🎵A6, 🎵D7, 🎵C♯7, 🎵E7, 🎵D7, 🎵C♯7, 🎵D7, 🎵D6, 🎵G6, 🎵B6, 🎵C♯7, 🎵A6, 🎵F♯6, 🎵D6, 🎵F♯6, 🎵F♯6, 🎵A6, 🎵C♯7, 🎵D7, 🎵F♯7, 🎵A7, 🎵B7, 🎵C8
+  SoundJumpConditional2(MusicData_76b9, MusicData_7662)
+; data ends at $76b8
+
+MusicData_76b9:
+  SoundEnvelope(200, 8, 12, 3, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵A6, 3, 🎵F♯6, 🎵G6, 🎵E6, 🎵C♯7, 🎵F♯6, 🎵E7, 🎵C♯7, 🎵E6, 2, 🎵F♯6, 🎵A6, 🎵F♯6, 🎵B6, 🎵D7, 🎵A6, 3, 🎵C♯7, 🎵D7, 🎵B6, 🎵A7, 48
+  SoundTranspose(+12)
+  SoundJump(MusicData_74ba)
+; data ends at $76df
+
+Song87_76E0:
+.db 3 ; channels
+  ChannelHeader $80, PSG0, 3, MusicData_76fc, -24, $00, 5, 2
+  ChannelHeader $80, PSG1, 3, MusicData_79f6, -24, $00, 2, 4
+  ChannelHeader $80, PSG2, 3, MusicData_7c6d, -24, $00, 5, 4
+
+MusicData_76fc:
+  SoundEnvelope(136, 8, 48, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(10, 1, 1, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵C♯7, 6, 6, 6, 3, 🎵D7, 🎵E7, 6, 🎵A6, 🎵A6, 3, 🎵G♯6, 🎵A6, 6, 🎵F♯6, 🎵B6, 🎵B6, 🎵B6, 3, 🎵A6, 🎵G♯6, 6, 3, 🎵B6, 🎵D7, 12, 🎵C♯7, 6, 6, 6, 3, 🎵D7, 🎵E7, 6, 🎵A6, 🎵A6, 3, 🎵G♯6, 🎵A6, 6, 🎵F♯6, 🎵B6, 3, 🎵A6, 🎵G♯6, 6, 🎵E6, 🎵A6, 24, 🎵C♯7, 6, 6, 6, 3, 🎵D7, 🎵E7, 6, 🎵A6, 🎵A6, 3, 🎵G♯6, 🎵A6, 6, 🎵F♯6, 🎵B6, 3, 🎵D7, 🎵C♯7, 6, 🎵B6, 🎵G♯6, 🎵G♯6, 3, 🎵B6, 🎵E6, 12, 🎵F♯6, 6, 6, 🎵D7, 🎵C♯7, 3, 🎵D7, 🎵C♯7, 6, 🎵B6, 3, 🎵C♯7, 🎵A6, 12, 🎵B6, 3, 🎵C♯7, 🎵D7, 🎵G♯6, 🎵B6, 6, 🎵G♯6, 🎵A6, 24
+  SoundJumpConditional1(MusicData_7770, MusicData_7901)
+; data ends at $776f
+
+MusicData_7770:
+  SoundEnvelope(248, 8, 48, 2, 8) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵F♯6, 3, 🎵D7, 🎵B6, 🎵G♯6, 🎵G♯6, 🎵E6, 🎵G♯6, 🎵B6, 🎵E6, 🎵C♯7, 🎵B6, 🎵A6, 🎵G♯6, 🎵A6, 🎵B6, 🎵E6, 🎵C♯7, 🎵A6, 🎵F♯6, 🎵D7, 🎵C♯7, 6, 🎵B6, 🎵B6, 3, 🎵G♯6, 🎵E6, 🎵C♯7, 🎵B6, 6, 🎵A6, 🎵C♯7, 3, 🎵D7, 🎵E7, 🎵A6, 🎵B6, 🎵G7, 🎵F7, 🎵E7, 🎵B6, 🎵G♯6, 🎵B6, 🎵D7, 🎵F♯7, 12, 3, 🎵D7, 🎵B6, 🎵C♯7, 🎵D7, 6, 🎵B6, 3, 🎵G♯6, 🎵A6, 24
+  SoundJumpConditional1(MusicData_77ba, MusicData_7901)
+; data ends at $77b9
+
+MusicData_77ba:
+  SoundEnvelope(200, 24, 32, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵C♯7, 3, 🎵D7, 🎵E7, 6, 6, 3, 🎵F♯7, 🎵E7, 12, 🎵A7, 3, 🎵F♯7, 🎵D7, 🎵C♯7, 🎵B6, 🎵C♯7, 🎵D7, 6, 6, 3, 🎵E7, 🎵D7, 24, 🎵B6, 3, 🎵D7, 🎵F♯7, 6, 6, 3, 🎵G♯7, 🎵A7, 🎵E7, 6, 🎵C♯7, 🎵C♯7, 3, 🎵D7, 🎵E7, 🎵B6, 🎵D7, 🎵F♯7, 6, 🎵C♯7, 3, 🎵E7, 🎵G♯7, 🎵B7, 🎵B7, 🎵G♯7, 🎵E7, 🎵D7, 🎵C♯7, 12, 🎵F♯6, 3, 🎵D7, 🎵B6, 🎵G♯6, 🎵G♯6, 🎵E6, 🎵G♯6, 🎵B6, 🎵E6, 🎵C♯7, 🎵B6, 🎵A6, 🎵G♯6, 🎵A6, 🎵B6, 🎵E6, 🎵C♯7, 🎵G7, 🎵F♯7, 🎵C♯7, 🎵F♯7, 🎵E7, 🎵D7, 🎵C♯7, 🎵B6, 🎵F7, 🎵E7, 🎵B6, 🎵E7, 🎵D7, 🎵C6, 🎵B6
+  SoundJumpConditional1(MusicData_7822, MusicData_7901)
+; data ends at $7821
+
+MusicData_7822:
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵C6, 3, 🎵A6, 🎵F♯6, 🎵D♯7, 🎵D7, 🎵C6, 🎵A♯6, 🎵A6, 🎵G6, 🎵A6, 🎵A♯6, 🎵G6, 🎵C♯7, 🎵E7, 🎵D♯7, 🎵C♯7
+  SoundEnvelope(248, 16, 32, 2, 8) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundChangeVolume(-1)
+.db 🎵F♯7, 🎵A7, 🎵G♯7, 🎵F♯7, 🎵G♯7, 🎵D8, 🎵B7, 🎵G♯7, 🎵A7, 24
+  SoundChangeVolume(+1)
+  SoundJumpConditional1(MusicData_785c, MusicData_7901)
+; data ends at $785b
+
+MusicData_785c:
+  SoundEnvelope(64, 8, 32, 2, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(24, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+  SoundChangeVolume(-1)
+.db 🎵E7, 9
+  SoundSetVibrato(16, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 3, 🎵F♯7, 🎵E7, 🎵D7, 🎵C♯7, 🎵D7, 🎵B6, 🎵G♯6, 🎵F♯7, 🎵E7, 6, 🎵D7
+  SoundSetVibrato(24, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵F♯7, 9, 3, 🎵G♯7, 🎵E7, 🎵C♯7, 🎵A7, 🎵G7, 9, 3, 🎵A7, 🎵G7, 🎵D♯7, 🎵C♯7
+  SoundSetVibrato(16, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵C♯7, 6, 🎵D7, 3, 🎵E7, 🎵G6, 🎵F♯6, 🎵D7, 🎵C♯7, 🎵B6, 6, 🎵D7, 3, 🎵F♯7, 🎵A7, 6, 🎵G♯7, 🎵B6, 3, 🎵E7, 🎵B7, 🎵G♯7, 🎵A7, 🎵F♯7, 🎵E7, 🎵D7, 🎵C♯7, 12, 🎵B6
+  SoundSetVibrato(24, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵E7, 9
+  SoundSetVibrato(16, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 3, 🎵F♯7, 🎵E7, 🎵D7, 🎵C♯7, 🎵D7, 6, 🎵B6, 3, 🎵C♯7, 🎵D7, 12
+  SoundSetVibrato(24, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵F♯7, 9, 🎵D7, 3, 🎵B6, 🎵G♯6, 🎵E7, 🎵E7, 🎵C♯7, 24, 🎵B5, 9, 3, 🎵D6, 🎵G6, 🎵B6, 🎵D7, 🎵C♯7, 🎵A6, 🎵F♯6, 🎵G6
+  SoundSetVibrato(16, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵A6, 12, 🎵B6, 3, 🎵C♯7, 🎵D7, 🎵A6, 🎵G6, 🎵G6, 🎵B6, 🎵C♯7
+  SoundSetVibrato(24, 1, 2, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵D7, 24
+  SoundChangeVolume(+1)
+  SoundJumpConditional1(MusicData_76fc, MusicData_7901)
+; data ends at $7900
+
+MusicData_7901:
+  SoundEnvelope(200, 8, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(24, 1, 1, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵F♯7, 3, 🎵G7, 🎵A7, 6, 🎵F♯7, 3, 🎵D7, 9, 🎵C♯7, 3, 🎵D7, 🎵E7, 6, 🎵C♯7, 3, 🎵A6, 9, 🎵B6, 3, 🎵G6, 🎵B6, 🎵D7, 🎵G7, 🎵F♯7, 🎵D7, 🎵E7, 🎵C6, 🎵D7, 🎵A6, 🎵B6, 🎵A6, 🎵B6, 🎵G6, 6, 🎵F♯7, 3, 🎵G7, 🎵A7, 6, 🎵F♯7, 3, 🎵D7, 9, 🎵C♯7, 3, 🎵D7, 🎵E7, 6, 🎵G7, 3, 🎵F♯7, 9, 🎵A6, 3, 🎵E7, 🎵A7, 🎵G7, 🎵F♯7, 🎵A6, 🎵D7, 🎵E7
+  SoundEnvelope(200, 8, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(24, 1, 1, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵G6, 3, 🎵C♯7, 🎵D7, 🎵A6, 🎵E7, 🎵D7, 🎵A6, 🎵G7
+  SoundSetVibrato(8, 1, 1, 4) ; Delay, delta, delta frames, flip frames
+.db 🎵C7, 🎵A7, 🎵F♯7, 🎵D7, 🎵C♯7, 🎵D7, 🎵C7, 🎵A7, 🎵F♯7, 🎵A7, 🎵C7, 🎵A7, 🎵F♯7, 🎵A7, 🎵F♯7, 🎵D7, 🎵C♯7, 🎵A7, 🎵G7, 🎵E7, 🎵F♯7, 🎵D7, 🎵A7, 🎵F♯7, 🎵B6, 🎵E7, 🎵C♯7, 🎵A7, 🎵F♯7, 🎵D7, 🎵G7, 🎵C♯7, 🎵C7, 🎵A7, 🎵F♯7, 🎵D7, 🎵C♯7, 🎵E7, 🎵C7, 🎵A7, 🎵G7, 🎵B7, 🎵G7, 🎵E7, 🎵F♯7, 🎵A7, 🎵F♯7, 🎵D7, 🎵G7, 🎵E7, 🎵B7, 🎵G7, 🎵E7, 🎵A7, 🎵F♯7, 🎵D7
+  SoundJumpConditional1(MusicData_79a0, MusicData_794a)
+; data ends at $799f
+
+MusicData_79a0:
+.db 🎵E7, 🎵G7, 🎵E7, 🎵C♯7, 🎵D7, 12
+  SoundEnvelope(240, 8, 32, 3, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(24, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵C♯7, 3, 🎵D7, 🎵E7, 6, 🎵C♯7, 3, 🎵A6, 9, 🎵F♯6, 3, 🎵G6, 🎵B6, 6, 🎵A6, 3, 🎵F♯6, 9, 🎵F♯7, 3, 🎵G7, 🎵A7, 6, 3, 🎵B7, 🎵C8, 6, 🎵D8, 3, 🎵C8, 🎵A7, 🎵B7, 🎵G7, 12, 🎵C♯7, 3, 🎵D7, 🎵E7, 6, 🎵C♯7, 3, 🎵A6, 9, 🎵G♯6, 3, 🎵A6, 🎵B6, 6, 🎵A6, 3, 🎵G♯6, 9, 🎵D7, 3, 🎵D8, 🎵B7, 🎵G7, 🎵F♯7, 🎵A7, 🎵C7, 🎵A7, 🎵F♯7, 6, 🎵B7, 🎵G7, 12
+  SoundJump(MusicData_76fc)
+; data ends at $79f5
+
+MusicData_79f6:
+  SoundEnvelope(136, 8, 48, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(10, 1, 1, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵E6, 15, 3, 🎵C♯6, 🎵A5, 🎵E6, 6, 🎵D6, 🎵F♯6, 3, 🎵E6, 🎵F♯6, 6, 🎵D6, 🎵F♯6, 🎵B5, 🎵E6, 🎵E6, 🎵E6, 3, 🎵G♯6, 🎵B6, 12, 🎵E6, 15, 3, 🎵C♯6, 🎵A6, 🎵G♯6, 6, 🎵E6, 🎵E6, 🎵C♯6, 🎵D6, 🎵G♯6, 3, 🎵F♯6, 🎵E6, 6, 🎵D6, 🎵E6, 🎵C♯6, 3, 🎵A5, 🎵F♯5, 🎵A5, 🎵E6, 6, 12, 3, 🎵C♯6, 🎵A5, 🎵G6, 🎵F♯6, 6, 🎵E6, 🎵C♯6, 3, 🎵D6, 🎵E6, 6, 🎵D6, 🎵G♯6, 3, 🎵B6, 🎵A6, 6, 🎵F♯6, 🎵E6, 12, 🎵A5, 🎵D6, 🎵A5, 6, 🎵F♯5, 🎵E6, 12, 🎵C♯6, 🎵F♯6, 3, 🎵G♯6, 🎵A6, 🎵E6, 🎵F♯6, 6, 🎵D6, 🎵E6, 12
+  SoundKeyUp()
+  SoundJumpConditional2(MusicData_7a5f, MusicData_7b95)
+; data ends at $7a5e
+
+MusicData_7a5f:
+  SoundEnvelope(248, 8, 48, 2, 8) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundSustain()
+.db 12, 🎵G♯5, 3, 🎵C♯6, 🎵B5, 🎵G♯5
+  SoundKeyUp()
+.db 12, 🎵C♯6, 3, 🎵E6, 🎵C♯6, 🎵A5, 🎵F♯6, 🎵E6, 🎵D6, 🎵E6, 🎵D6, 🎵C♯6, 🎵D6, 🎵B5, 🎵G6, 🎵E6, 🎵C♯6, 🎵G6, 🎵E6, 🎵C♯6, 🎵E6, 🎵E6, 🎵A6, 🎵F♯6, 🎵D6, 🎵E6, 🎵G♯6, 🎵E7, 🎵D7, 🎵C♯7, 🎵G♯6, 🎵E6, 🎵G♯6, 🎵B6, 🎵D7, 12, 🎵A6, 6, 🎵F♯6, 🎵D6, 🎵B5, 🎵E6, 12
+  SoundKeyUp()
+  SoundJumpConditional2(MusicData_7aa3, MusicData_7b95)
+; data ends at $7aa2
+
+MusicData_7aa3:
+  SoundEnvelope(200, 3, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(16, 1, 2, 8) ; Delay, delta, delta frames, flip frames
+  SoundChangeVolume(+2)
+.db 🎵E6, 12, 🎵C♯6, 6, 🎵D6, 🎵E6, 12, 🎵A5, 🎵F♯6, 🎵D6, 6, 🎵E6, 🎵F♯6, 12, 🎵F♯5, 3, 🎵A5, 🎵D6, 🎵F♯6, 🎵E6, 12, 🎵F♯6, 🎵C♯6, 🎵E6, 🎵F♯6, 3, 🎵A6, 🎵D7, 6, 🎵A6, 3, 🎵C♯7, 🎵E7, 🎵G♯7, 🎵G♯7, 🎵E7, 🎵C♯7, 🎵B6, 🎵A6, 12
+  SoundChangeVolume(-2)
+  SoundEnvelope(200, 24, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵D6, 6, 6, 🎵B5, 12, 🎵C♯6, 6, 6, 🎵A5, 12, 🎵G6, 🎵G6, 3, 🎵F♯6, 🎵E6, 🎵D6, 🎵D6, 6, 🎵B5, 🎵E6, 🎵D6
+  SoundJumpConditional2(MusicData_7afa, MusicData_7b95)
+; data ends at $7af9
+
+MusicData_7afa:
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵F♯5, 3, 3, 🎵A5, 🎵A5, 🎵C5, 🎵C5, 🎵D♯6, 🎵D♯6, 🎵G5, 🎵G5, 🎵A♯5, 🎵A♯5, 🎵D♯6, 🎵D♯6, 🎵G6, 🎵G6
+  SoundChangeVolume(-1)
+.db 🎵D7, 6, 🎵B6, 🎵E6, 🎵G♯6
+  SoundEnvelope(248, 16, 32, 2, 8) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵D7, 24
+  SoundChangeVolume(+1)
+  SoundJumpConditional2(MusicData_7b2c, MusicData_7b95)
+; data ends at $7b2b
+
+MusicData_7b2c:
+  SoundEnvelope(40, 12, 48, 3, 6) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundChangeVolume(+1)
+.db 🎵E6, 12, 🎵F♯6, 6, 🎵D6, 🎵B5, 12, 🎵E6, 🎵D7, 🎵E7, 3, 🎵C♯7, 🎵A6, 6, 🎵D♯7, 12, 🎵A♯6, 6, 🎵G6, 🎵E6, 🎵C♯6, 🎵C♯6, 3, 🎵D6, 🎵B5, 6, 🎵F♯6, 🎵B6, 3, 🎵D7, 🎵E7, 12, 🎵G♯6, 3, 🎵B6, 🎵G♯7, 🎵E7, 🎵F♯7, 🎵D7, 🎵B6, 🎵G♯6, 🎵E6, 6, 🎵A5, 🎵G♯6, 12, 🎵C♯7, 🎵A6, 6, 🎵E6, 🎵F♯6, 12, 🎵B6, 🎵D7, 9, 🎵B6, 3, 🎵G♯6, 6, 🎵E6, 🎵A6, 3, 🎵E6, 🎵F♯6, 🎵A6, 🎵C♯7, 🎵G7, 9, 🎵E6, 🎵E6, 3, 🎵B6, 6, 🎵G6, 🎵A6, 🎵D6, 🎵F♯6, 12, 🎵G6, 6, 🎵F♯6, 🎵D6, 🎵G6, 🎵A6, 24
+  SoundChangeVolume(-1)
+  SoundJumpConditional2(MusicData_79f6, MusicData_7b95)
+; data ends at $7b94
+
+MusicData_7b95:
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 48, 🎵G6, 3, 🎵E6, 🎵G6, 🎵B6, 🎵D7, 🎵B6, 🎵G♯6, 🎵B6, 🎵A6, 🎵B6, 🎵F♯6, 🎵G6, 🎵E6, 🎵F♯6, 🎵D6, 6, 3, 🎵E6, 🎵F♯6, 6, 🎵D6, 3, 🎵B5, 9, 🎵A6, 3, 🎵B6, 🎵C♯7, 6, 🎵E7, 3, 🎵D7, 9, 🎵F♯6, 3, 🎵A6, 🎵E6, 🎵C♯6, 🎵D6, 🎵F♯6, 🎵A6, 🎵F♯6
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵B7, 3, 🎵G7, 🎵F♯7, 🎵A7, 🎵B6, 🎵G♯6, 🎵C♯7, 🎵E7, 🎵A6, 🎵C6, 🎵E6, 🎵B6, 🎵F♯6, 🎵A6, 🎵D7, 🎵F♯7, 🎵D7, 🎵F♯7, 🎵B6, 🎵D7, 🎵A6, 🎵C6, 🎵F♯6, 🎵A6, 🎵A6, 🎵C♯7, 🎵E7, 🎵C♯7, 🎵D7, 🎵B6, 🎵F♯7, 🎵D7, 🎵G6, 🎵B6, 🎵A6, 🎵F♯6, 🎵B6, 🎵G♯6, 🎵A6, 🎵E6, 🎵A6, 🎵C6, 🎵D6, 🎵F♯6, 🎵E6, 🎵C♯6, 🎵A6, 🎵C6, 🎵B5, 🎵D6, 🎵E6, 🎵G6, 🎵D6, 🎵F♯6, 🎵A6, 🎵B6, 🎵E6, 🎵G6, 🎵G6, 🎵B6, 🎵D6, 🎵F♯6, 🎵A6, 🎵B6
+  SoundJumpConditional2(MusicData_7c1e, MusicData_7bcd)
+; data ends at $7c1d
+
+MusicData_7c1e:
+.db 🎵G6, 6, 🎵B6, 🎵F♯6, 12
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(22, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵C♯6, 3, 🎵D6, 🎵E6, 6, 🎵C♯6, 3, 🎵A5, 9, 🎵D6, 3, 🎵E6, 🎵F♯6, 6, 🎵E6, 3, 🎵D6, 9, 🎵D7, 3, 🎵E7, 🎵F♯7, 6, 3, 🎵G7, 🎵A7, 6, 3, 🎵F♯7, 🎵E7, 🎵F♯7, 🎵E7, 12, 🎵A6, 3, 🎵B6, 🎵C♯7, 6, 🎵A6, 3, 🎵F♯6, 9, 🎵D6, 3, 🎵F♯6, 🎵G♯6, 6, 🎵F♯6, 3, 🎵E6, 9, 🎵D6, 6, 🎵B5, 🎵F♯5, 🎵A5, 🎵D6, 🎵G6, 🎵D6, 12
+  SoundJump(MusicData_79f6)
+; data ends at $7c6c
+
+MusicData_7c6d:
+  SoundEnvelope(136, 8, 48, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(10, 1, 1, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵A5, 15, 🎵C♯6, 3, 🎵A5, 🎵F♯5, 🎵C♯6, 6, 🎵B5, 🎵A5, 🎵D6, 🎵D6, 🎵B5, 🎵G♯5, 🎵B5, 🎵B5, 🎵G♯5, 🎵E6, 12, 🎵C♯6, 15, 3, 🎵A5, 🎵C♯6, 🎵E6, 6, 🎵C♯6, 🎵C♯6, 🎵A5, 🎵A5, 12, 🎵B5, 6, 🎵G♯5, 🎵C♯6, 12, 🎵F♯5, 🎵C♯6, 🎵C♯6, 3, 🎵A5, 🎵F♯5, 🎵E6, 🎵C♯6, 12, 🎵A5, 🎵B5, 6, 🎵G♯5, 🎵E6, 🎵D6, 🎵C♯6, 12, 12, 🎵A5, 🎵F♯6, 🎵C♯6, 🎵A5, 🎵E6, 9, 🎵G♯5, 3, 🎵B5, 6, 🎵D6, 🎵C♯6, 24
+  SoundJumpConditional2(MusicData_7cc0, MusicData_7dca)
+; data ends at $7cbf
+
+MusicData_7cc0:
+  SoundEnvelope(248, 8, 48, 2, 8) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 48, 🎵A5, 3, 🎵F♯5, 🎵A5, 6, 🎵B5, 🎵G5, 🎵B5, 12, 🎵C♯6, 🎵A5, 6, 🎵F♯5, 🎵D6, 🎵C♯6, 🎵G♯5, 🎵G♯5, 3, 🎵E5, 🎵B5, 12, 🎵F♯6, 6, 🎵D6, 🎵A5, 🎵F♯5, 🎵B5, 24
+  SoundJumpConditional2(MusicData_7cee, MusicData_7dca)
+; data ends at $7ced
+
+MusicData_7cee:
+  SoundEnvelope(200, 3, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundChangeVolume(+2)
+.db 🎵A5, 12, 6, 🎵B5, 🎵C♯6, 12, 12, 🎵D6, 🎵B5, 6, 🎵G♯5, 🎵B5, 12, 🎵A5, 3, 🎵D6, 🎵G6, 🎵A6, 🎵B5, 12, 🎵D6, 🎵A5, 🎵G♯5, 🎵A5, 6, 🎵D6, 🎵C♯6, 🎵E6, 🎵E6, 🎵C♯6, 🎵E6, 🎵C♯6, 3, 🎵A5
+  SoundChangeVolume(-2)
+  SoundEnvelope(200, 8, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵B5, 6, 6, 🎵G♯5, 🎵E6, 🎵E6, 🎵E6, 🎵C♯6, 🎵C♯6, 3, 🎵E6
+  SoundEnvelope(200, 8, 60, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵E6, 12, 🎵D6, 3, 🎵C♯6, 🎵B5, 6, 6, 🎵G♯5, 🎵C♯6, 🎵B5
+  SoundJumpConditional2(MusicData_7d4b, MusicData_7dca)
+; data ends at $7d4a
+
+MusicData_7d4b:
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵A6, 6, 🎵F♯6, 🎵A5, 🎵C5, 🎵A♯5, 🎵C♯6, 🎵G6, 🎵A♯6
+  SoundChangeVolume(-1)
+.db 🎵A5, 🎵E6, 🎵C♯6, 🎵F♯5
+  SoundEnvelope(248, 16, 32, 2, 8) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵A5, 24
+  SoundChangeVolume(+1)
+  SoundJumpConditional2(MusicData_7d74, MusicData_7dca)
+; data ends at $7d73
+
+MusicData_7d74:
+  SoundEnvelope(136, 20, 32, 4, 4) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 1, 1, 6) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 24, 🎵G♯5, 6, 🎵F♯5, 🎵C♯6, 12, 🎵A6, 🎵E6, 6, 🎵C♯6, 🎵A♯6, 12, 🎵G6, 6, 🎵D♯6, 🎵A6, 🎵E6, 🎵G6, 🎵D6, 🎵D6, 🎵B5, 🎵A6, 12, 🎵B5, 6, 🎵G♯5, 🎵B5, 🎵E6, 🎵F♯6, 12, 🎵E6, 🎵A6, 6, 🎵A5, 🎵E6, 🎵C♯6, 🎵B5, 🎵G♯5, 🎵E6, 🎵B5, 🎵A5, 9, 🎵B5, 3, 🎵F♯5, 🎵D5, 🎵A5, 6, 🎵E6, 🎵C♯6, 3, 🎵A5, 🎵A6, 🎵C♯7, 9
+  SoundKeyUp()
+.db 24, 🎵A5, 6, 🎵F♯5, 🎵D6, 12, 🎵E6, 6, 🎵C♯6, 🎵B5, 🎵E6, 🎵F♯6, 24
+  SoundJumpConditional2(MusicData_76fc, MusicData_7901)
+; data ends at $7dc9
+
+MusicData_7dca:
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 48, 🎵D6, 3, 🎵B5, 🎵G5, 🎵B5, 🎵G♯5, 🎵B5, 🎵E6, 🎵D6, 🎵C5, 6, 🎵A5, 🎵F♯5, 🎵G5
+  SoundKeyUp()
+.db 48, 🎵D6, 3, 🎵E6, 🎵C♯6, 🎵A5, 🎵F♯5, 6, 🎵A5
+  SoundEnvelope(200, 8, 60, 8, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(12, 2, 1, 8) ; Delay, delta, delta frames, flip frames
+.db 🎵B5, 6, 🎵G♯5, 🎵A5, 🎵C♯6, 🎵D6, 3, 🎵E6, 🎵F♯5, 6, 3, 🎵A5, 🎵D6, 🎵F♯6, 🎵A5, 🎵D6, 🎵C♯5, 🎵F♯5, 🎵D6, 🎵A5, 🎵F♯5, 🎵D6, 🎵E6, 🎵C♯6, 🎵A5, 🎵A5, 🎵B5, 🎵G5, 🎵D6, 🎵B5, 🎵E5, 🎵F♯5, 🎵C♯6, 🎵A5, 🎵D5, 🎵F♯5, 🎵C♯6, 🎵G5, 🎵F♯5, 🎵D5, 🎵A5, 🎵A5, 🎵G5, 🎵A5, 🎵E5, 🎵F♯5, 🎵G5, 🎵B5, 🎵G5, 🎵C♯6, 🎵A5, 🎵A5, 🎵F♯5, 🎵F♯5, 🎵C♯6, 🎵B5, 🎵B5, 🎵G5, 🎵A5, 🎵F♯5, 🎵F♯5, 🎵D5
+  SoundJumpConditional2(MusicData_7e3d, MusicData_794a)
+; data ends at $7e3c
+
+MusicData_7e3d:
+.db 🎵E6, 6, 🎵C♯6, 🎵A5, 12
+  SoundEnvelope(216, 16, 48, 4, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+  SoundSetVibrato(16, 1, 1, 8) ; Delay, delta, delta frames, flip frames
+  SoundKeyUp()
+.db 30, 🎵F♯5, 6, 🎵C♯6, 3, 🎵A5, 9, 6, 🎵D5, 🎵B5, 🎵G5, 🎵A5, 3, 🎵D6, 🎵C♯6, 🎵D6, 🎵B5, 12, 🎵E6, 6, 🎵A5, 🎵C♯6, 12, 🎵B5, 6, 🎵D6, 🎵C♯6, 12, 🎵B5, 6, 🎵G5, 🎵A5, 🎵D6, 🎵A5, 🎵D6, 🎵B5, 12
+  SoundJump(MusicData_7c6d)
+; data ends at $7e75
+
+SFX90_7E76:
+.db 2 ; channels
+  ChannelHeader $80, PSG1, 1, MusicData_7e90, +0, $00, 1, 1
+  ChannelHeader $80, PSG2, 1, MusicData_7e89, +0, $00, 1, 1
+
+MusicData_7e89:
+  SoundStereo(10)
+  SetFadeDependentAttenuation(1)
+  SoundJump(MusicData_7e96)
+; data ends at $7e8f
+
+MusicData_7e90:
+  SoundDetune(+10)
+  SoundStereo(1)
+  SetFadeDependentAttenuation(0)
+  SoundGetGlobalTranspose()
+  SoundEnvelope(255, 1, 255, 0, 0) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵D♯8, 3, 🎵F♯8, 🎵G♯8
+  SoundChangeVolume(+2)
+  SoundTranspose($ff)
+  SoundLoop(0, 4, MusicData_7e9d) ; index, count, location
+; data ends at $7ea9
+
+; Orphaned/unused?
+MusicData_7eaa:
+.db 🎵D♯8, 3, 🎵F♯8, 3, 🎵G♯8, 3
+  SoundChangeVolume(+2)
+  SoundTranspose(+1)
+  SoundLoop(0, 2, MusicData_7eaa) ; index, count, location
+; data ends at $7eb8
+
+SFX91_7EBA:
+.db 1 ; channels
+  ChannelHeader $80, PSG3, 1, MusicData_7ec4, +0, $00, 7, 1
+
+MusicData_7ec4:
+  SoundRawPSG($e7)
+  SoundSetVibrato(1, 1, 253, 111) ; Delay, delta, delta frames, flip frames
+  SoundEnvelope(255, 16, 32, 6, 20) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵F♯8, 3, 🎵D♯7, 3
+  SoundChangeVolume(+2)
+  SoundSustain()
+  SoundLoop(0, 5, MusicData_7ed3) ; index, count, location
+; data ends at $7edc
+
+.db $F2 ; junk?
+
+SFX92_7EDE:
+.db 1 ; channels
+  ; Flag sets us to raw PSG mode?
+  ChannelHeader $88, PSG1, 1, MusicData_7ee8, +0, $00, 0, 0
+MusicData_7ee8:
+  SoundRawPSG($e3)
+  SoundSetVibrato(1, 1, 16, 5) ; $F0 $01 $01 $10 $05
+  SoundStereo($01) ; $FF $01
+; Now the raw data...
+.db $00, $30, $02 ; $030, 2
+  SoundStereo($10)
+.db $00 $5D $02 ;
+  SoundStereo($00)
+.db $00 $E3 $03
+  SoundChangeVolume(+2)
+  SoundLoop(0, 5, MusicData_7efb)
+  SoundEnd()
+
+SFX93_7F06:
+.db 2 ; channels
+  ChannelHeader $80, PSG1, 1, MusicData_7f19, +0, $00, 0, 0
+  ChannelHeader $80, PSG2, 1, MusicData_7f19, +0, $00, 0, 0
+
+MusicData_7f19:
+  SoundDetune(-1)
+  SoundSetVibrato(1, 2, 9, 6) ; Delay, delta, delta frames, flip frames
+.db 🎵C5, 4, 🎵D6, 🎵C6, 🎵E6, 🎵F6, 🎵C♯7, 🎵G6, 🎵A6
+  SoundSustain()
+.db 🎵C6, 2
+  SoundChangeVolume(+1)
+  SoundLoop(0, 8, MusicData_7f29) ; index, count, location
+; data ends at $7f32
+
+SFX94_7F34:
+.db 2 ; channels
+  ChannelHeader $80, PSG1, 1, MusicData_7f47, +0, $00, 0, 1
+  ChannelHeader $80, PSG2, 1, MusicData_7f49, +0, $00, 0, 1
+
+MusicData_7f47:
+  SoundDetune(+3)
+  SoundSetVibrato(9, 3, 192, 4) ; Delay, delta, delta frames, flip frames
+.db 🎵G5, 3, 🎵A5, 5, 🎵D6, 5
+  SoundChangeVolume(+2)
+  SoundLoop(0, 8, MusicData_7f50) ; index, count, location
+; data ends at $7f5a
+
+MusicData_7f49:
+  SoundSetVibrato(9, 3, 192, 4) ; Delay, delta, delta frames, flip frames
+.db 🎵G5, 3, 🎵A5, 5, 🎵D6, 5
+  SoundChangeVolume(+2)
+  SoundLoop(0, 8, MusicData_7f50) ; index, count, location
+; data ends at $7f5a
+
+SFX95_7F5C:
+.db 1 ; channels
+  ChannelHeader $88, PSG3, 1, MusicData_7f66, +0, $00, 0, 5
+
+MusicData_7f66:
+  SoundRawPSG($e4)
+.db 0, 16, 2
+  SoundEnd
+; data ends at $7f6b
+
+SFX96_7F6C:
+.db 1 ; channels
+  ChannelHeader $88, PSG3, 1, MusicData_7f76, +0, $00, 0, 0
+
+MusicData_7f76:
+  SoundRawPSG($e7)
+  SoundSetVibrato(1, 1, 38, 64) ; Delay, delta, delta frames, flip frames
+.db 0
+  SoundKeyUp()
+.db 3, 0, 48, 6, 0, 48, 12
+  SoundChangeVolume(+2)
+  SoundLoop(0, 6, MusicData_7f83) ; index, count, location
+; data ends at $7f8c
+
+SFX90_7F8E:
+.db 2 ; channels
+  ChannelHeader $80, PSG1, 1, MusicData_7fa1, +0, $00, 0, 0
+  ChannelHeader $80, PSG2, 1, MusicData_7fa3, +0, $00, 0, 0
+
+MusicData_7fa1:
+  SoundDetune(+1)
+  SoundSetVibrato(6, 1, 2, 8) ; Delay, delta, delta frames, flip frames
+  SoundEnvelope(180, 6, 20, 10, 30) ; Attack rate, decay rate, sustain level, sustain rate, release rate
+.db 🎵D♯8, 10
+  SoundStereo(1)
+.db 🎵G8, 2
+  SoundSustain()
+  SoundStereo(10)
+.db 2
+  SoundSustain()
+  SoundStereo(0)
+.db 4
+  SoundChangeVolume(+2)
+  SoundLoop(0, 5, MusicData_7fb0) ; index, count, location
+; data ends at $7fc2
